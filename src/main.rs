@@ -1,0 +1,166 @@
+mod app;
+mod feeds;
+mod subscriptions;
+mod ui;
+
+use anyhow::{Context, Result, ensure};
+use app::{App, KeyAction};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event, KeyEventKind};
+use ratatui::DefaultTerminal;
+use std::{
+    env,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use subscriptions::Opml;
+
+#[derive(Parser)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
+struct Cli {
+    /// Start with cached articles instead of refreshing feeds on launch.
+    #[arg(long)]
+    no_refresh: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Import an OPML file, preserving the folder tree.
+    Import {
+        file: PathBuf,
+        /// Replace existing subscriptions.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Export the current subscriptions and folders as OPML.
+    Export { file: PathBuf },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let subscriptions = paperboy_dir("XDG_CONFIG_HOME", ".config")?.join("subscriptions.opml");
+    match cli.command {
+        Some(Command::Import { file, replace }) => {
+            ensure!(
+                replace || !subscriptions.try_exists()?,
+                "subscriptions already exist; use --replace to overwrite them"
+            );
+            let opml = Opml::load(&file)?;
+            opml.save(&subscriptions)?;
+            println!(
+                "Imported {} subscriptions into {}",
+                opml.feed_urls().len(),
+                subscriptions.display()
+            );
+        }
+        Some(Command::Export { file }) => {
+            let opml = load_subscriptions(&subscriptions)?;
+            opml.save(&file)?;
+            println!(
+                "Exported {} subscriptions to {}",
+                opml.feed_urls().len(),
+                file.display()
+            );
+        }
+        None => {
+            ensure!(
+                io::stdin().is_terminal() && io::stdout().is_terminal(),
+                "the reader needs an interactive terminal; use --help for other commands"
+            );
+            let cache = paperboy_dir("XDG_CACHE_HOME", ".cache")?.join("articles.json");
+            let mut app = App::new(load_subscriptions(&subscriptions)?, cache);
+            if !cli.no_refresh {
+                app.refresh();
+            }
+            let result = ratatui::try_init().and_then(|mut terminal| run(&mut terminal, &mut app));
+            let restore = ratatui::try_restore();
+            result.context("run reader")?;
+            restore.context("restore terminal")?;
+            app.poll_feeds();
+            app.flush_cache().context("save article cache")?;
+        }
+    }
+    Ok(())
+}
+
+fn load_subscriptions(path: &Path) -> Result<Opml> {
+    if path.try_exists()? {
+        Opml::load(path)
+    } else {
+        Ok(Opml::default())
+    }
+}
+
+fn paperboy_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
+    if let Some(path) = env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(path.join("paperboy"));
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("HOME is not set to an absolute path")?;
+    Ok(home.join(fallback).join("paperboy"))
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let mut ui = ui::Ui::default();
+    // Keep ownership of the clipboard while running, as required by X11 and Wayland.
+    let mut clipboard = None;
+    let mut redraw = true;
+    loop {
+        redraw |= app.poll_feeds();
+        if redraw {
+            terminal.draw(|frame| ui.draw(frame, app))?;
+            redraw = false;
+        }
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    match app.key(key) {
+                        KeyAction::Quit => return Ok(()),
+                        KeyAction::Continue => {}
+                        KeyAction::Open(url) => match open::that_detached(url.as_str()) {
+                            Ok(()) => app.set_notice("Sent article link to your default browser"),
+                            Err(err) => app.set_notice(format!("Could not open browser: {err}")),
+                        },
+                        KeyAction::Yank(url) => {
+                            match yank_url(&mut clipboard, terminal.backend_mut(), url.as_str()) {
+                                Ok(notice) => app.set_notice(notice),
+                                Err(err) => app.set_notice(format!("Could not copy URL: {err}")),
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
+                Event::Resize(..) => redraw = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn yank_url(
+    clipboard: &mut Option<arboard::Clipboard>,
+    output: &mut impl Write,
+    url: &str,
+) -> io::Result<&'static str> {
+    if clipboard.is_none() {
+        *clipboard = arboard::Clipboard::new().ok();
+    }
+    if let Some(clipboard) = clipboard
+        && clipboard.set_text(url).is_ok()
+    {
+        return Ok("Copied article URL to clipboard");
+    }
+    // OSC 52 lets a compatible terminal handle the clipboard, including over SSH.
+    write!(output, "\x1b]52;c;{}\x07", BASE64_STANDARD.encode(url))?;
+    output.flush()?;
+    Ok("Sent article URL to terminal clipboard (OSC 52)")
+}

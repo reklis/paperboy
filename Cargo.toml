@@ -1,0 +1,25 @@
+[package]
+name = "paperboy"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal RSS reader with Vim keys and OPML subscriptions"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+base64 = "0.23.1"
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.28"
+feed-rs = "3"
+futures-util = "0.3"
+html2text = "0.17"
+open = "5.4.5"
+quick-xml = { version = "0.42", features = ["serialize"] }
+ratatui = "0.29"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+textwrap = "0.16"
+tokio = { version = "1", features = ["rt"] }
