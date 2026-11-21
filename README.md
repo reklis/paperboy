@@ -13,7 +13,17 @@ If subscriptions are already imported, just run `cargo run --locked`. Paperboy s
 
 To install the `paperboy` command locally, run `cargo install --path . --locked`.
 
-## Keys
+## Daily Newspaper
+
+Press `2` to open **Daily Newspaper** or `1` to return to **Articles**, the default tab. The newspaper starts on today (UTC). Use `h` / `l` or ← / → to step through dates with cached articles or saved editions, and `t` to return to today.
+
+Once the feeds finish refreshing, press `Enter` to generate or update the selected day's edition. It considers dated articles across **all** subscriptions in the current cache, regardless of your selected feed or search filter. Busy days are processed in batches, then a final pass across the whole edition combines coverage of the same event into one story. Scroll the issue with `j` / `k`, arrow keys, or page keys. The digest is AI-generated; the source names under each story tell you which feeds it drew from.
+
+Generation sends RSS feed names, headlines, and short excerpts to OpenRouter only when you request it. Set `OPENROUTER_API_KEY` in your environment or in a `.env` file in the directory you launch Paperboy from. The default is the low-cost `google/gemini-2.5-flash-lite`. Override it with `PAPERBOY_NEWSPAPER_MODEL` in the environment or `.env` (for example, `PAPERBOY_NEWSPAPER_MODEL=openrouter/free` for the rate-limited free router).
+
+Editions are saved to `$XDG_CACHE_HOME/paperboy/newspaper/` (default: `~/.cache/paperboy/newspaper/`) and can be reread without an API call even after those articles leave the feed cache. New editions can only use articles still in the cache; undated articles are excluded.
+
+## Article tab keys
 
 | Key | Action |
 | --- | --- |

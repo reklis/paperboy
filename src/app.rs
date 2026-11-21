@@ -1,5 +1,6 @@
 use crate::{
     feeds::{self, Article, Cache, FeedResult},
+    newspaper::Newspaper,
     subscriptions::{Opml, Outline},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -26,6 +27,12 @@ impl Pane {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Articles,
+    Newspaper,
+}
+
 pub struct TreeRow {
     pub label: String,
     pub depth: usize,
@@ -49,6 +56,8 @@ struct SearchInput {
 }
 
 pub struct App {
+    pub view: View,
+    pub newspaper: Newspaper,
     pub focus: Pane,
     pub tree: Vec<TreeRow>,
     pub visible: Vec<usize>,
@@ -104,6 +113,8 @@ impl App {
         }
         tree[0].end = tree.len();
         let mut app = Self {
+            view: View::Articles,
+            newspaper: Newspaper::new(cache_path.with_file_name("newspaper")),
             focus: Pane::Feeds,
             tree,
             visible: Vec::new(),
@@ -230,6 +241,10 @@ impl App {
         } else {
             self.status.clone()
         }
+    }
+
+    pub fn newspaper_status(&self) -> String {
+        self.newspaper.status(&self.cache, self.refresh.is_some())
     }
 
     pub fn selected_row(&self) -> &TreeRow {
@@ -411,6 +426,30 @@ impl App {
             self.edit_search(key);
             return KeyAction::Continue;
         }
+        if !ctrl {
+            match key.code {
+                KeyCode::Char('q') => return KeyAction::Quit,
+                KeyCode::Char('1' | '2') => {
+                    self.view = if key.code == KeyCode::Char('1') {
+                        View::Articles
+                    } else {
+                        View::Newspaper
+                    };
+                    return KeyAction::Continue;
+                }
+                KeyCode::Char('r') => {
+                    self.refresh();
+                    return KeyAction::Continue;
+                }
+                _ => {}
+            }
+        }
+        if self.view == View::Newspaper {
+            self.awaiting_g = !ctrl && !pending_g && key.code == KeyCode::Char('g');
+            self.newspaper
+                .key(key, &self.cache, self.refresh.is_some(), pending_g);
+            return KeyAction::Continue;
+        }
         if ctrl {
             match key.code {
                 KeyCode::Char('d') => self.page(1, true),
@@ -420,8 +459,6 @@ impl App {
             return KeyAction::Continue;
         }
         match key.code {
-            KeyCode::Char('q') => return KeyAction::Quit,
-            KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('/') => self.begin_search(),
             KeyCode::Esc if !self.search.is_empty() => {
                 self.search.clear();
@@ -641,6 +678,50 @@ mod tests {
             app.selected_article().unwrap().0.title,
             "https://example.com/b"
         );
+    }
+
+    #[test]
+    fn newspaper_dates_use_all_feeds_and_leave_the_reader_selection_intact() {
+        let mut app = test_app();
+        let day = app.newspaper.day.pred_opt().unwrap();
+        let midnight = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let first = app.cache.get_mut("https://example.com/a").unwrap();
+        first.articles[0].date = Some(midnight);
+        let mut previous = first.articles[0].clone();
+        previous.date = Some(midnight - chrono::TimeDelta::seconds(1));
+        first.articles.push(previous);
+        let second = app.cache.get_mut("https://example.com/b").unwrap();
+        second.articles[0].date = Some(midnight + chrono::TimeDelta::seconds(86_399));
+        let mut undated = second.articles[0].clone();
+        undated.date = None;
+        second.articles.push(undated);
+
+        assert!(app.view == View::Articles);
+        press(&mut app, KeyCode::Down); // Select the folder, excluding feed b.
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "COM/A");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('2'));
+        assert!(app.view == View::Newspaper);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.newspaper.day, day);
+        assert_eq!(
+            app.newspaper_status(),
+            format!("2 cached articles for {day} UTC")
+        );
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.newspaper.day, day.pred_opt().unwrap());
+        assert_eq!(
+            app.newspaper_status(),
+            format!("1 cached article for {} UTC", app.newspaper.day)
+        );
+        press(&mut app, KeyCode::Char('1'));
+        assert!(app.view == View::Articles);
+        assert_eq!(app.selected_row().label, "Folder");
+        assert!(app.focus == Pane::Articles);
+        assert_eq!(app.article_list.selected(), Some(1));
+        assert_eq!(app.search_query(), ("COM/A", false));
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub struct Feed {
     pub articles: Vec<Article>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Article {
     pub id: String,
     pub title: String,

@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Pane},
+    app::{App, Pane, View},
     feeds::{self, Article},
 };
 use ratatui::{
@@ -16,6 +16,8 @@ const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const ARTICLE_MARKER: &str = "› ";
 const HELP_WIDE: &str = " h/l panes · j/k move · / search · o open · y yank · gg/G · ^u/^d page · Enter · r refresh · q quit";
 const HELP_NARROW: &str = " / search · o open · y yank · h/l panes · j/k move\n gg/G · ^u/^d page · Enter fold/read · r refresh · q quit";
+const NEWSPAPER_HELP: &str =
+    " h/l edition · t today · Enter generate/update · j/k scroll · r refresh · q quit";
 
 #[derive(Default)]
 pub struct Ui {
@@ -27,24 +29,51 @@ impl Ui {
     pub fn draw(&mut self, frame: &mut Frame, app: &mut App) {
         let area = frame.area();
         let stacked = area.width < 72;
-        let footer_height = if usize::from(area.width) < Span::raw(HELP_WIDE).width() {
+        let newspaper = app.view == View::Newspaper;
+        let help = if newspaper { NEWSPAPER_HELP } else { HELP_WIDE };
+        let footer_height = if usize::from(area.width) < Span::raw(help).width() {
             2
         } else {
             1
         };
         let [header, content, footer] = Layout::vertical([
-            Constraint::Length(1),
+            Constraint::Length(if newspaper { 1 } else { 2 }),
             Constraint::Min(0),
             Constraint::Length(footer_height),
         ])
         .areas(area);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" PAPERBOY ", ACCENT.add_modifier(Modifier::BOLD)),
-                Span::raw(feeds::one_line(&app.status())),
-            ])),
-            header,
-        );
+        let tabs = vec![
+            Span::styled(" PAPERBOY ", BOLD),
+            Span::styled(
+                " [1 Articles] ",
+                if newspaper { DIM } else { selection(true) },
+            ),
+            Span::styled(
+                " [2 Daily Newspaper] ",
+                if newspaper { selection(true) } else { DIM },
+            ),
+        ];
+        frame.render_widget(Line::from(tabs), header);
+        if newspaper {
+            draw_newspaper(frame, app, content);
+            frame.render_widget(
+                Paragraph::new(NEWSPAPER_HELP)
+                    .style(DIM)
+                    .wrap(Wrap { trim: true }),
+                footer,
+            );
+            return;
+        }
+        if header.height > 1 {
+            frame.render_widget(
+                Line::styled(format!(" {}", feeds::one_line(&app.status())), DIM),
+                Rect {
+                    y: header.y + 1,
+                    height: 1,
+                    ..header
+                },
+            );
+        }
         let sizes = [20, 35, 45].map(Constraint::Percentage);
         let panes = if stacked {
             Layout::vertical(sizes)
@@ -98,6 +127,98 @@ impl Ui {
             inner,
         );
     }
+}
+
+fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
+    let status = app.newspaper_status();
+    let paper = &mut app.newspaper;
+    let mut block = pane(format!(" {} · UTC ", paper.day), true);
+    let inner = block.inner(area);
+    if inner.is_empty() {
+        frame.render_widget(block, area);
+        return;
+    }
+    let width = inner.width.min(90);
+    let inner = Rect {
+        x: inner.x + (inner.width - width) / 2,
+        width,
+        ..inner
+    };
+    let width = usize::from(width);
+    let mut status_lines = Vec::new();
+    append_wrapped(&mut status_lines, &status, width, DIM);
+    let [status_area, body] = Layout::vertical([
+        Constraint::Length((status_lines.len() as u16).min(inner.height.saturating_sub(1))),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    paper.height = usize::from(body.height);
+
+    let mut lines = vec![Line::default()];
+    append_wrapped(&mut lines, "THE DAILY PAPERBOY", width, BOLD);
+    append_wrapped(
+        &mut lines,
+        &paper.day.format("%A, %B %-d, %Y").to_string(),
+        width,
+        DIM,
+    );
+    if let Some(edition) = &paper.edition {
+        append_wrapped(
+            &mut lines,
+            &format!(
+                "AI edition · RSS articles considered: {} · {}",
+                edition.article_count, edition.model
+            ),
+            width,
+            DIM,
+        );
+        let mut section = None;
+        for story in &edition.stories {
+            if section != Some(story.section) {
+                lines.push(Line::default());
+                append_wrapped(
+                    &mut lines,
+                    story.section.label(),
+                    width,
+                    ACCENT.add_modifier(Modifier::BOLD),
+                );
+                section = Some(story.section);
+            }
+            lines.push(Line::default());
+            append_wrapped(&mut lines, &story.headline, width, BOLD);
+            append_wrapped(&mut lines, &story.summary, width, Style::default());
+            append_wrapped(
+                &mut lines,
+                &format!("Sources: {}", story.sources.join(" · ")),
+                width,
+                DIM,
+            );
+        }
+    } else {
+        lines.push(Line::default());
+        append_wrapped(
+            &mut lines,
+            "No edition yet. Press Enter to send this day's RSS headlines and excerpts to OpenRouter and generate a newspaper.",
+            width,
+            DIM,
+        );
+    }
+    let max_scroll = lines.len().saturating_sub(paper.height);
+    paper.scroll = paper.scroll.min(max_scroll);
+    let end = (paper.scroll + paper.height).min(lines.len());
+    if max_scroll > 0 && width >= 16 {
+        block = block.title_bottom(
+            Line::from(format!(" {end}/{} ", lines.len())).alignment(Alignment::Right),
+        );
+    }
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(Text::from(status_lines)), status_area);
+    frame.render_widget(
+        Paragraph::new(Text::from(
+            lines.drain(paper.scroll..end).collect::<Vec<_>>(),
+        )),
+        body,
+    );
 }
 
 fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool) {
@@ -425,8 +546,8 @@ mod tests {
         let mut ui = Ui::default();
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(row(buffer, 1, 20..55).starts_with("╭ Articles (2) "));
-        let lines: Vec<_> = (2..5).map(|y| row(buffer, y, 23..54)).collect();
+        assert!(row(buffer, 2, 20..55).starts_with("╭ Articles (2) "));
+        let lines: Vec<_> = (3..6).map(|y| row(buffer, y, 23..54)).collect();
         assert_eq!(
             lines
                 .join(" ")
@@ -435,20 +556,20 @@ mod tests {
                 .join(" "),
             format!("{title} · Test")
         );
-        assert_eq!(buffer[(21, 2)].symbol(), "›");
-        assert_eq!(buffer[(21, 3)].symbol(), " ");
-        assert!(buffer[(23, 4)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(21, 3)].symbol(), "›");
+        assert_eq!(buffer[(21, 4)].symbol(), " ");
+        assert!(buffer[(23, 5)].modifier.contains(Modifier::REVERSED));
 
         terminal.backend_mut().resize(60, 30);
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(row(buffer, 6, 0..60).starts_with("╭ Articles (2) "));
+        assert!(row(buffer, 7, 0..60).starts_with("╭ Articles (2) "));
         assert_eq!(app.article_heights, [2, 1]);
         assert_eq!(app.article_list.selected(), Some(0));
-        assert!(row(buffer, 8, 3..59).contains("entire story title"));
+        assert!(row(buffer, 9, 3..59).contains("entire story title"));
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
-        assert!(row(terminal.backend().buffer(), 9, 1..59).starts_with("› Next story"));
+        assert!(row(terminal.backend().buffer(), 10, 1..59).starts_with("› Next story"));
     }
 
     #[test]
@@ -463,11 +584,54 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(row(buffer, 28, 0..60).starts_with(" / 雪"));
         assert!(row(buffer, 29, 0..60).contains("Esc cancel"));
-        assert!(row(buffer, 7, 1..59).contains("No headlines match this search."));
+        assert!(row(buffer, 8, 1..59).contains("No headlines match this search."));
 
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         assert!(row(terminal.backend().buffer(), 29, 0..60).contains("Esc clear"));
+    }
+
+    #[test]
+    fn newspaper_renders_separate_from_the_article_tab() {
+        use crate::newspaper::{Edition, Section, Story};
+
+        let mut app = app_with_headlines(&["RSS headline"]);
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        let mut ui = Ui::default();
+        let press =
+            |app: &mut App, key| app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        press(&mut app, '2');
+        app.newspaper.edition = Some(Edition {
+            model: "test-model".to_owned(),
+            article_count: 1,
+            stories: vec![Story {
+                section: Section::Culture,
+                headline: "The library opens a reading room".to_owned(),
+                summary: "The new room is open to the public.".to_owned(),
+                sources: vec!["Test Gazette".to_owned()],
+            }],
+        });
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen = (0..20)
+            .map(|y| row(buffer, y, 0..70))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for label in [
+            "[2 Daily Newspaper]",
+            "THE DAILY PAPERBOY",
+            "Culture",
+            "The library opens a reading room",
+            "Sources: Test Gazette",
+        ] {
+            assert!(screen.contains(label));
+        }
+        assert!(!screen.contains("RSS headline"));
+
+        press(&mut app, '1');
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!((0..20).any(|y| row(buffer, y, 0..70).contains("RSS headline")));
     }
 
     #[test]
@@ -501,7 +665,7 @@ mod tests {
         let title = "A headline that takes two rows in this window";
         let oversized = "very long headline ".repeat(40);
         let mut app = app_with_headlines(&[title, title, title, title, &oversized]);
-        let mut terminal = Terminal::new(TestBackend::new(100, 7)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
         let mut ui = Ui::default();
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         assert_eq!(app.article_heights, [2, 2, 2, 2, 3]);
@@ -513,7 +677,7 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!(row(buffer, 2, 21..54).starts_with("› very long headline"));
-        assert!(row(buffer, 5, 20..55).contains("Enter to read"));
+        assert!(row(buffer, 3, 21..54).starts_with("› very long headline"));
+        assert!(row(buffer, 6, 20..55).contains("Enter to read"));
     }
 }

@@ -1,5 +1,6 @@
 mod app;
 mod feeds;
+mod newspaper;
 mod subscriptions;
 mod ui;
 
@@ -116,6 +117,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut redraw = true;
     loop {
         redraw |= app.poll_feeds();
+        redraw |= app.newspaper.poll();
         if redraw {
             terminal.draw(|frame| ui.draw(frame, app))?;
             redraw = false;
