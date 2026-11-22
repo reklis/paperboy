@@ -1,4 +1,5 @@
 mod app;
+mod article_page;
 mod feeds;
 mod newspaper;
 mod subscriptions;

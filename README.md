@@ -19,7 +19,11 @@ Press `2` to open **Daily Newspaper** or `1` to return to **Articles**, the defa
 
 Once the feeds finish refreshing, press `Enter` to generate or update the selected day's edition. It considers dated articles across **all** subscriptions in the current cache, regardless of your selected feed or search filter. Busy days are processed in batches, then a final pass across the whole edition combines coverage of the same event into one story. Scroll the issue with `j` / `k`, arrow keys, or page keys. The digest is AI-generated; the source names under each story tell you which feeds it drew from.
 
-Generation sends RSS feed names, headlines, and short excerpts to OpenRouter only when you request it. Set `OPENROUTER_API_KEY` in your environment or in a `.env` file in the directory you launch Paperboy from. The default is the low-cost `google/gemini-2.5-flash-lite`. Override it with `PAPERBOY_NEWSPAPER_MODEL` in the environment or `.env` (for example, `PAPERBOY_NEWSPAPER_MODEL=openrouter/free` for the rate-limited free router).
+When you generate an edition, Paperboy fetches linked publisher pages and extracts the main article text. If a page is unavailable or doesn't yield usable text, Paperboy falls back to the RSS excerpt (or just the headline). It doesn't run JavaScript or bypass paywalls. The edition shows how many articles used publisher text. Feed names, headlines, and up to 4,000 characters of extracted text per article are sent to OpenRouter only when you request generation. The **Articles** tab still shows the original RSS preview.
+
+For desktop launchers, put `OPENROUTER_API_KEY=your-key` in `$XDG_CONFIG_HOME/paperboy/.env` (default: `~/.config/paperboy/.env`). Keep the file private with `chmod 600 ~/.config/paperboy/.env` (adjust the path if you use `XDG_CONFIG_HOME`). If you previously kept a `.env` in the checkout, move it to this location; the working directory is no longer used for configuration.
+
+The default model is the low-cost, paid `openai/gpt-6-luna`. Generation uses your OpenRouter credits. To use a different model that supports JSON responses, set `PAPERBOY_NEWSPAPER_MODEL` in the same file. Environment variables override the file for both settings.
 
 Editions are saved to `$XDG_CACHE_HOME/paperboy/newspaper/` (default: `~/.cache/paperboy/newspaper/`) and can be reread without an API call even after those articles leave the feed cache. New editions can only use articles still in the cache; undated articles are excluded.
 

@@ -163,10 +163,15 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
         DIM,
     );
     if let Some(edition) = &paper.edition {
+        let page_count = edition
+            .page_article_count
+            .map_or_else(String::new, |count| {
+                format!(" · {count} from publisher pages")
+            });
         append_wrapped(
             &mut lines,
             &format!(
-                "AI edition · RSS articles considered: {} · {}",
+                "AI edition · {} articles{page_count} · {}",
                 edition.article_count, edition.model
             ),
             width,
@@ -198,7 +203,7 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::default());
         append_wrapped(
             &mut lines,
-            "No edition yet. Press Enter to send this day's RSS headlines and excerpts to OpenRouter and generate a newspaper.",
+            "No edition yet. Press Enter to fetch this day's article pages and send extracted text (or RSS excerpts) to OpenRouter.",
             width,
             DIM,
         );
@@ -592,6 +597,17 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_layout_renders_past_65_536_cells() {
+        let mut app = app_with_headlines(&["RSS headline"]);
+        let mut terminal = Terminal::new(TestBackend::new(548, 156)).unwrap();
+        let mut ui = Ui::default();
+        terminal.draw(|frame| ui.draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(row(buffer, 0, 0..80).contains("PAPERBOY"));
+        assert!(row(buffer, 155, 0..548).contains("q quit"));
+    }
+
+    #[test]
     fn newspaper_renders_separate_from_the_article_tab() {
         use crate::newspaper::{Edition, Section, Story};
 
@@ -604,6 +620,7 @@ mod tests {
         app.newspaper.edition = Some(Edition {
             model: "test-model".to_owned(),
             article_count: 1,
+            page_article_count: Some(1),
             stories: vec![Story {
                 section: Section::Culture,
                 headline: "The library opens a reading room".to_owned(),
@@ -620,6 +637,7 @@ mod tests {
         for label in [
             "[2 Daily Newspaper]",
             "THE DAILY PAPERBOY",
+            "1 from publisher pages",
             "Culture",
             "The library opens a reading room",
             "Sources: Test Gazette",
