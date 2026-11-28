@@ -2,6 +2,18 @@
 
 Paperboy is a terminal RSS and Atom reader built in Rust with Ratatui. The left pane is your subscription tree, the middle pane lists articles from the selected feed or folder, and the right pane shows the selected article. Folders include articles from their subfolders, and **All feeds** shows everything. On narrow terminals the panes stack vertically.
 
+## Install from source
+
+With Rust and Cargo installed, build the [latest release](https://github.com/reklis/paperboy/releases/latest) from its Git tag:
+
+```sh
+cargo install --locked --git https://github.com/reklis/paperboy --tag v0.3.0
+paperboy import path/to/subscriptions.opml
+paperboy
+```
+
+An OpenRouter key is only needed to generate Daily Newspaper editions, not to read RSS or Atom feeds.
+
 ## Run from this checkout
 
 ```sh
@@ -60,3 +72,7 @@ paperboy import --replace updated.opml
 Import preserves the OPML folder tree. It requires `--replace` to overwrite an existing subscription list. Export writes to the specified path. Subscriptions live in `$XDG_CONFIG_HOME/paperboy/subscriptions.opml` (default: `~/.config/paperboy/subscriptions.opml`), and the local article cache lives in `$XDG_CACHE_HOME/paperboy/articles.json` (default: `~/.cache/paperboy/articles.json`).
 
 Run `cargo test --locked` to check OPML round-tripping, feed parsing, and folder navigation.
+
+## License
+
+Paperboy is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
