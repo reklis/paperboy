@@ -1,7 +1,6 @@
 use crate::{
-    article_page,
+    article_page, config_dir,
     feeds::{self, Article, Cache},
-    paperboy_dir,
     subscriptions::write_atomic,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -296,7 +295,7 @@ struct Config {
 
 impl Config {
     fn load() -> Result<Self> {
-        let path = paperboy_dir("XDG_CONFIG_HOME", ".config")?.join(".env");
+        let path = config_dir()?.join(".env");
         Self::load_from(
             &path,
             env::var("OPENROUTER_API_KEY").ok(),

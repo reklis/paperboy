@@ -12,6 +12,9 @@ Download an archive from the [latest GitHub release](https://github.com/reklis/p
 | Linux, ARM64 | `paperboy-linux-arm64.tar.gz` |
 | macOS, Apple silicon | `paperboy-macos-arm64.tar.gz` |
 | macOS, Intel | `paperboy-macos-x86_64.tar.gz` |
+| Windows, 64-bit Intel or AMD | `paperboy-windows-x86_64.zip` |
+
+### Linux and macOS
 
 Extract the archive and install the executable. For example, on 64-bit Intel/AMD Linux:
 
@@ -28,6 +31,20 @@ Make sure `$HOME/.local/bin` is on your `PATH`, then import your subscriptions a
 paperboy import path/to/subscriptions.opml
 paperboy
 ```
+
+### Windows
+
+In PowerShell or Windows Terminal, open the folder where you downloaded the ZIP and run:
+
+```powershell
+Expand-Archive .\paperboy-windows-x86_64.zip -DestinationPath .
+Set-Location .\paperboy-windows-x86_64
+.\paperboy.exe --version
+.\paperboy.exe import 'C:\path\to\subscriptions.opml'
+.\paperboy.exe
+```
+
+You can move `paperboy.exe` to a folder on your user `PATH` to run it from anywhere.
 
 The release also includes `SHA256SUMS` and `paperboy-source.tar.gz` (the corresponding source with vendored dependencies).
 
@@ -52,11 +69,11 @@ Once the feeds finish refreshing, press `Enter` to generate or update the select
 
 When you generate an edition, Paperboy fetches linked publisher pages and extracts the main article text. If a page is unavailable or doesn't yield usable text, Paperboy falls back to the RSS excerpt (or just the headline). It doesn't run JavaScript or bypass paywalls. The edition shows how many articles used publisher text. Feed names, headlines, and up to 4,000 characters of extracted text per article are sent to OpenRouter only when you request generation. The **Articles** tab still shows the original RSS preview.
 
-For desktop launchers, put `OPENROUTER_API_KEY=your-key` in `$XDG_CONFIG_HOME/paperboy/.env` (default: `~/.config/paperboy/.env`). Keep the file private with `chmod 600 ~/.config/paperboy/.env` (adjust the path if you use `XDG_CONFIG_HOME`). If you previously kept a `.env` in the checkout, move it to this location; the working directory is no longer used for configuration.
+For desktop launchers, put `OPENROUTER_API_KEY=your-key` in `.env` in the [config folder](#config-and-cache-locations). On Linux and macOS, keep the file private with `chmod 600` on that file. The working directory is not used for configuration.
 
 The default model is the low-cost, paid `openai/gpt-6-luna`. Generation uses your OpenRouter credits. To use a different model that supports JSON responses, set `PAPERBOY_NEWSPAPER_MODEL` in the same file. Environment variables override the file for both settings.
 
-Editions are saved to `$XDG_CACHE_HOME/paperboy/newspaper/` (default: `~/.cache/paperboy/newspaper/`) and can be reread without an API call even after those articles leave the feed cache. New editions can only use articles still in the cache; undated articles are excluded.
+Editions are saved in the `newspaper` subfolder of the [cache folder](#config-and-cache-locations) and can be reread without an API call even after those articles leave the feed cache. New editions can only use articles still in the cache; undated articles are excluded.
 
 ## Article tab keys
 
@@ -88,7 +105,16 @@ paperboy export backup.opml
 paperboy import --replace updated.opml
 ```
 
-Import preserves the OPML folder tree. It requires `--replace` to overwrite an existing subscription list. Export writes to the specified path. Subscriptions live in `$XDG_CONFIG_HOME/paperboy/subscriptions.opml` (default: `~/.config/paperboy/subscriptions.opml`), and the local article cache lives in `$XDG_CACHE_HOME/paperboy/articles.json` (default: `~/.cache/paperboy/articles.json`).
+Import preserves the OPML folder tree. It requires `--replace` to overwrite an existing subscription list. Export writes to the specified path.
+
+## Config and cache locations
+
+| System | Default config folder | Default cache folder |
+| --- | --- | --- |
+| Linux and macOS | `~/.config/paperboy` | `~/.cache/paperboy` |
+| Windows | `%APPDATA%\paperboy` | `%LOCALAPPDATA%\paperboy` |
+
+An absolute `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` overrides the respective base folder on any platform; Paperboy appends `paperboy`. The config folder holds `subscriptions.opml` and the optional `.env`; the cache folder holds `articles.json` and saved newspaper editions.
 
 Run `cargo test --locked` to check OPML round-tripping, feed parsing, and folder navigation.
 

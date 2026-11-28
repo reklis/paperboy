@@ -47,7 +47,7 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let subscriptions = paperboy_dir("XDG_CONFIG_HOME", ".config")?.join("subscriptions.opml");
+    let subscriptions = config_dir()?.join("subscriptions.opml");
     match cli.command {
         Some(Command::Import { file, replace }) => {
             ensure!(
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
                 io::stdin().is_terminal() && io::stdout().is_terminal(),
                 "the reader needs an interactive terminal; use --help for other commands"
             );
-            let cache = paperboy_dir("XDG_CACHE_HOME", ".cache")?.join("articles.json");
+            let cache = cache_dir()?.join("articles.json");
             let mut app = App::new(load_subscriptions(&subscriptions)?, cache);
             if !cli.no_refresh {
                 app.refresh();
@@ -100,18 +100,33 @@ fn load_subscriptions(path: &Path) -> Result<Opml> {
     }
 }
 
-fn paperboy_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
-    if let Some(path) = env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
+fn config_dir() -> Result<PathBuf> {
+    paperboy_dir("XDG_CONFIG_HOME", ".config", "APPDATA")
+}
+
+fn cache_dir() -> Result<PathBuf> {
+    paperboy_dir("XDG_CACHE_HOME", ".cache", "LOCALAPPDATA")
+}
+
+fn paperboy_dir(xdg_env: &str, home_subdir: &str, windows_env: &str) -> Result<PathBuf> {
+    if let Some(path) = absolute_env_path(xdg_env) {
         return Ok(path.join("paperboy"));
     }
-    let home = env::var_os("HOME")
+    let base = if cfg!(windows) {
+        absolute_env_path(windows_env)
+            .with_context(|| format!("{windows_env} is not set to an absolute path"))?
+    } else {
+        absolute_env_path("HOME")
+            .context("HOME is not set to an absolute path")?
+            .join(home_subdir)
+    };
+    Ok(base.join("paperboy"))
+}
+
+fn absolute_env_path(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .context("HOME is not set to an absolute path")?;
-    Ok(home.join(fallback).join("paperboy"))
 }
 
 #[derive(Default)]
