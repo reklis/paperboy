@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::{StreamExt, stream};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -70,6 +70,14 @@ pub struct Story {
     pub headline: String,
     pub summary: String,
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl Story {
+    pub fn web_url(&self) -> Option<Url> {
+        feeds::web_url(self.link.as_deref()?)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -337,6 +345,9 @@ struct SourceArticle {
     headline: String,
     content_source: ContentSource,
     excerpt: String,
+    // Keep publisher URLs local; the model cites numeric IDs only.
+    #[serde(skip)]
+    link: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -390,6 +401,7 @@ fn prepare_article(
         headline: feeds::one_line(&article.title).chars().take(320).collect(),
         content_source,
         excerpt,
+        link: article.link.clone(),
     }
 }
 
@@ -498,6 +510,7 @@ fn apply_story_merges(plan: &str, stories: Vec<Story>) -> Result<Vec<Story>> {
         );
         let mut anchor = usize::MAX;
         let mut section = Section::Other;
+        let mut link = None;
         let mut sources = BTreeSet::new();
         for id in group.draft_ids {
             let index = id
@@ -507,10 +520,11 @@ fn apply_story_merges(plan: &str, stories: Vec<Story>) -> Result<Vec<Story>> {
             let draft = slots[index]
                 .take()
                 .context("The merge plan reused a draft ID")?;
-            // Keep the earliest placement and its section in the sorted edition.
+            // Keep the first draft's placement, section, and primary link.
             if index < anchor {
                 anchor = index;
                 section = draft.section;
+                link = draft.link;
             }
             sources.extend(draft.sources);
         }
@@ -521,6 +535,7 @@ fn apply_story_merges(plan: &str, stories: Vec<Story>) -> Result<Vec<Story>> {
                 headline,
                 summary,
                 sources: sources.into_iter().collect(),
+                link,
             },
         ));
     }
@@ -664,25 +679,24 @@ fn parse_stories(text: &str, articles: &[SourceArticle]) -> Result<Vec<Story>> {
                 !headline.is_empty() && !summary.is_empty(),
                 "OpenRouter returned an incomplete story"
             );
-            let sources: BTreeSet<_> = story
-                .source_ids
-                .into_iter()
-                .map(|id| {
-                    id.checked_sub(1)
-                        .and_then(|index| articles.get(index))
-                        .map(|article| article.source.clone())
-                        .context("OpenRouter cited an unknown article")
-                })
-                .collect::<Result<_>>()?;
-            ensure!(
-                !sources.is_empty(),
-                "OpenRouter returned a story without sources"
-            );
+            let mut cited = story.source_ids.into_iter().map(|id| {
+                id.checked_sub(1)
+                    .and_then(|index| articles.get(index))
+                    .context("OpenRouter cited an unknown article")
+            });
+            let first = cited
+                .next()
+                .context("OpenRouter returned a story without sources")??;
+            let mut sources = BTreeSet::from([first.source.clone()]);
+            for article in cited {
+                sources.insert(article?.source.clone());
+            }
             Ok(Story {
                 section: story.section,
                 headline,
                 summary,
                 sources: sources.into_iter().collect(),
+                link: first.link.clone(),
             })
         })
         .collect()
@@ -784,19 +798,35 @@ mod tests {
 
     #[test]
     fn prepares_plain_rss_excerpts_and_validates_citations() {
-        let batch = [prepare_article(
-            1,
-            "Example Gazette",
-            &Article {
-                id: "example".to_owned(),
-                title: " New library\n opens ".to_owned(),
-                date: None,
-                link: Some("https://example.com/story".to_owned()),
-                body: format!("<p>Reading &amp; learning {}</p>", "界".repeat(1000)),
-                is_html: true,
-            },
-            None,
-        )];
+        let article = Article {
+            id: "example".to_owned(),
+            title: " New library\n opens ".to_owned(),
+            date: None,
+            link: Some("https://example.com/story".to_owned()),
+            body: format!("<p>Reading &amp; learning {}</p>", "界".repeat(1000)),
+            is_html: true,
+        };
+        let batch = [
+            prepare_article(1, "Example Gazette", &article, None),
+            prepare_article(
+                2,
+                "Second Gazette",
+                &Article {
+                    link: Some("https://example.com/second".to_owned()),
+                    ..article.clone()
+                },
+                None,
+            ),
+            prepare_article(
+                3,
+                "No Link",
+                &Article {
+                    link: None,
+                    ..article
+                },
+                None,
+            ),
+        ];
         assert!(matches!(batch[0].content_source, ContentSource::Rss));
         assert_eq!(batch[0].headline, "New library opens");
         assert!(batch[0].excerpt.starts_with("Reading & learning "));
@@ -809,7 +839,15 @@ mod tests {
         };
         let stories = parse_stories(&draft("[1,1]"), &batch).unwrap();
         assert_eq!(stories[0].sources, ["Example Gazette"]);
-        for ids in ["[]", "[0]", "[2]"] {
+        let stories = parse_stories(&draft("[2,1]"), &batch).unwrap();
+        assert_eq!(stories[0].sources, ["Example Gazette", "Second Gazette"]);
+        assert_eq!(
+            stories[0].link.as_deref(),
+            Some("https://example.com/second")
+        );
+        let stories = parse_stories(&draft("[3,1]"), &batch).unwrap();
+        assert!(stories[0].link.is_none());
+        for ids in ["[]", "[0]", "[1,4]"] {
             assert!(parse_stories(&draft(ids), &batch).is_err());
         }
     }
@@ -830,6 +868,7 @@ mod tests {
         assert_eq!(payload["id"], 1);
         assert_eq!(payload["content_source"], "publisher_page");
         assert_eq!(payload["excerpt"], page);
+        assert!(payload.get("link").is_none());
     }
 
     #[test]
@@ -867,12 +906,17 @@ mod tests {
             (Section::TopStories, "City investigates transit records leak", "Northbridge says it is investigating a possible disclosure of transit permit records.", &["City Desk", "Metro Wire"][..]),
             (Section::Politics, "Northbridge approves transit budget", "The council voted to fund two new bus routes.", &["Council News"][..]),
             (Section::ScienceAndTech, "Parking permits exposed in Northbridge incident", "The transit agency says the affected records include parking permits.", &["Metro Wire", "Tech Gazette"][..]),
-        ].into_iter().map(|(section, headline, summary, sources)| Story {
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (section, headline, summary, sources))| Story {
             section,
             headline: headline.to_owned(),
             summary: summary.to_owned(),
             sources: sources.iter().map(|s| (*s).to_owned()).collect(),
-        }).collect()
+            link: Some(format!("https://example.com/story/{index}")),
+        })
+        .collect()
     }
 
     #[test]
@@ -895,6 +939,14 @@ mod tests {
             "The council voted to fund two new bus routes."
         );
         assert_eq!(stories[1].sources, ["Council News"]);
+        assert_eq!(
+            stories[0].link.as_deref(),
+            Some("https://example.com/story/0")
+        );
+        assert_eq!(
+            stories[1].link.as_deref(),
+            Some("https://example.com/story/1")
+        );
     }
 
     #[test]
@@ -930,6 +982,7 @@ mod tests {
                 headline: "Library opens".to_owned(),
                 summary: "It has a reading room.".to_owned(),
                 sources: vec!["Example Gazette".to_owned()],
+                link: Some("https://example.com/story".to_owned()),
             }],
         }))
         .unwrap();
@@ -943,15 +996,20 @@ mod tests {
         assert_eq!(edition.article_count, 22);
         assert_eq!(edition.page_article_count, Some(17));
         assert_eq!(edition.stories[0].headline, "Library opens");
+        assert_eq!(
+            edition.stories[0].link.as_deref(),
+            Some("https://example.com/story")
+        );
         reopened.move_day(&Cache::new(), true);
         assert_eq!(reopened.day, today());
         assert!(reopened.edition.is_none());
     }
 
     #[test]
-    fn old_editions_without_page_counts_still_load() {
-        let saved = r#"{"model":"old-model","article_count":22,"stories":[]}"#;
+    fn old_editions_without_page_counts_or_links_still_load() {
+        let saved = r#"{"model":"old-model","article_count":22,"stories":[{"section":"culture","headline":"Library opens","summary":"It has a reading room.","sources":["Example Gazette"]}]}"#;
         let edition: Edition = serde_json::from_str(saved).unwrap();
         assert_eq!(edition.page_article_count, None);
+        assert!(edition.stories[0].web_url().is_none());
     }
 }

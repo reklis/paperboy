@@ -17,7 +17,7 @@ To install the `paperboy` command locally, run `cargo install --path . --locked`
 
 Press `2` to open **Daily Newspaper** or `1` to return to **Articles**, the default tab. The newspaper starts on today (UTC). Use `h` / `l` or ← / → to step through dates with cached articles or saved editions, and `t` to return to today.
 
-Once the feeds finish refreshing, press `Enter` to generate or update the selected day's edition. It considers dated articles across **all** subscriptions in the current cache, regardless of your selected feed or search filter. Busy days are processed in batches, then a final pass across the whole edition combines coverage of the same event into one story. Scroll the issue with `j` / `k`, arrow keys, or page keys. The digest is AI-generated; the source names under each story tell you which feeds it drew from.
+Once the feeds finish refreshing, press `Enter` to generate or update the selected day's edition. It considers dated articles across **all** subscriptions in the current cache, regardless of your selected feed or search filter. Busy days are processed in batches, then a final pass across the whole edition combines coverage of the same event into one story. Scroll the issue with `j` / `k`, arrow keys, or page keys. The digest is AI-generated; the source names under each story tell you which feeds it drew from. Left-click a story to open its first cited article in your default browser. Older saved editions don't contain links; press `Enter` to update them if their articles are still cached.
 
 When you generate an edition, Paperboy fetches linked publisher pages and extracts the main article text. If a page is unavailable or doesn't yield usable text, Paperboy falls back to the RSS excerpt (or just the headline). It doesn't run JavaScript or bypass paywalls. The edition shows how many articles used publisher text. Feed names, headlines, and up to 4,000 characters of extracted text per article are sent to OpenRouter only when you request generation. The **Articles** tab still shows the original RSS preview.
 
@@ -33,7 +33,7 @@ Editions are saved to `$XDG_CACHE_HOME/paperboy/newspaper/` (default: `~/.cache/
 | --- | --- |
 | `h` / `l`, ← / → | Focus the previous / next pane |
 | `Tab` / `Shift+Tab` | Cycle focus |
-| `j` / `k`, ↓ / ↑ | Move the selection or scroll the article |
+| `j` / `k`, ↓ / ↑ | Move the selection or scroll the article; the headline list keeps the highlight near the middle when possible |
 | `gg` / `G` | Jump to the top / bottom |
 | `Ctrl+u` / `Ctrl+d` | Move half a page (`PageUp` / `PageDown` for a full page) |
 | `Enter` / `Space` | Expand or collapse the selected folder |
@@ -46,7 +46,7 @@ Editions are saved to `$XDG_CACHE_HOME/paperboy/newspaper/` (default: `~/.cache/
 | `r` | Refresh feeds |
 | `q`, `Ctrl+c` | Quit |
 
-Search filters headlines as you type, ignoring case. Select **All feeds** to search across subscriptions. Press `/` again to edit the current filter, or `Ctrl+u` while typing to clear the query.
+Search filters headlines as you type, ignoring case. Start the query with `-` to hide headlines containing the phrase: press `/`, type `-black friday`, and press `Enter`. Select **All feeds** to filter across subscriptions. Press `/` again to edit the current filter, or `Ctrl+u` while typing to clear the query.
 
 If no desktop clipboard is available, `y` sends the URL to the terminal clipboard via OSC 52. This works over SSH if the terminal (and multiplexer, if used) allows it.
 

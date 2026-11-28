@@ -34,6 +34,12 @@ pub struct Article {
     pub is_html: bool,
 }
 
+pub fn web_url(link: &str) -> Option<Url> {
+    Url::parse(link)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
 pub type Cache = HashMap<String, Feed>;
 pub type FeedResult = (String, Result<Feed>);
 

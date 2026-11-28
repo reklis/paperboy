@@ -1,10 +1,11 @@
 use crate::{
-    app::{App, Pane, View},
+    app::{App, KeyAction, Pane, View},
     feeds::{self, Article},
 };
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, HighlightSpacing, List, ListItem, Paragraph, Wrap},
@@ -16,17 +17,30 @@ const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const ARTICLE_MARKER: &str = "› ";
 const HELP_WIDE: &str = " h/l panes · j/k move · / search · o open · y yank · gg/G · ^u/^d page · Enter · r refresh · q quit";
 const HELP_NARROW: &str = " / search · o open · y yank · h/l panes · j/k move\n gg/G · ^u/^d page · Enter fold/read · r refresh · q quit";
-const NEWSPAPER_HELP: &str =
-    " h/l edition · t today · Enter generate/update · j/k scroll · r refresh · q quit";
+const NEWSPAPER_HELP: &str = " h/l edition · t today · Enter generate/update · j/k scroll · click story to open · r refresh · q quit";
 
 #[derive(Default)]
 pub struct Ui {
     preview_key: Option<(u64, usize)>,
     preview: Vec<Line<'static>>,
+    newspaper_stories: Vec<(Rect, usize)>,
 }
 
 impl Ui {
+    pub fn mouse(&self, app: &mut App, event: MouseEvent) -> Option<KeyAction> {
+        if app.view != View::Newspaper || event.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let position = Position::new(event.column, event.row);
+        let (_, index) = self
+            .newspaper_stories
+            .iter()
+            .find(|(area, _)| area.contains(position))?;
+        Some(app.open_newspaper_story(*index))
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, app: &mut App) {
+        self.newspaper_stories.clear();
         let area = frame.area();
         let stacked = area.width < 72;
         let newspaper = app.view == View::Newspaper;
@@ -55,7 +69,7 @@ impl Ui {
         ];
         frame.render_widget(Line::from(tabs), header);
         if newspaper {
-            draw_newspaper(frame, app, content);
+            draw_newspaper(frame, app, content, &mut self.newspaper_stories);
             frame.render_widget(
                 Paragraph::new(NEWSPAPER_HELP)
                     .style(DIM)
@@ -129,7 +143,12 @@ impl Ui {
     }
 }
 
-fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_newspaper(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    story_hits: &mut Vec<(Rect, usize)>,
+) {
     let status = app.newspaper_status();
     let paper = &mut app.newspaper;
     let mut block = pane(format!(" {} · UTC ", paper.day), true);
@@ -155,6 +174,7 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
     paper.height = usize::from(body.height);
 
     let mut lines = vec![Line::default()];
+    let mut story_rows = Vec::new();
     append_wrapped(&mut lines, "THE DAILY PAPERBOY", width, BOLD);
     append_wrapped(
         &mut lines,
@@ -178,7 +198,7 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
             DIM,
         );
         let mut section = None;
-        for story in &edition.stories {
+        for (index, story) in edition.stories.iter().enumerate() {
             if section != Some(story.section) {
                 lines.push(Line::default());
                 append_wrapped(
@@ -190,7 +210,13 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
                 section = Some(story.section);
             }
             lines.push(Line::default());
-            append_wrapped(&mut lines, &story.headline, width, BOLD);
+            let start = lines.len();
+            let style = if story.web_url().is_some() {
+                ACCENT.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                BOLD
+            };
+            append_wrapped(&mut lines, &story.headline, width, style);
             append_wrapped(&mut lines, &story.summary, width, Style::default());
             append_wrapped(
                 &mut lines,
@@ -198,6 +224,7 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
                 width,
                 DIM,
             );
+            story_rows.push((index, start..lines.len()));
         }
     } else {
         lines.push(Line::default());
@@ -211,6 +238,21 @@ fn draw_newspaper(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_scroll = lines.len().saturating_sub(paper.height);
     paper.scroll = paper.scroll.min(max_scroll);
     let end = (paper.scroll + paper.height).min(lines.len());
+    // Use the same wrapped rows and clipped viewport as the rendered paragraph.
+    for (index, rows) in story_rows {
+        let top = rows.start.max(paper.scroll);
+        let bottom = rows.end.min(end);
+        if top < bottom {
+            story_hits.push((
+                Rect {
+                    y: body.y + (top - paper.scroll) as u16,
+                    height: (bottom - top) as u16,
+                    ..body
+                },
+                index,
+            ));
+        }
+    }
     if max_scroll > 0 && width >= 16 {
         block = block.title_bottom(
             Line::from(format!(" {end}/{} ", lines.len())).alignment(Alignment::Right),
@@ -232,7 +274,7 @@ fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool) {
     }
     let hint = Span::styled(
         if editing {
-            " Enter apply · Esc cancel · ^u clear "
+            " -phrase excludes · Enter apply · Esc cancel · ^u clear "
         } else {
             " / edit search · Esc clear · o open · y yank "
         },
@@ -346,10 +388,10 @@ fn draw_articles(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut block = pane(format!(" Articles ({count}) "), active);
     app.article_heights.clear();
     if count == 0 {
-        let message = if app.search_query().0.trim().is_empty() {
-            "No articles in this selection."
-        } else {
+        let message = if app.has_search_filter() {
             "No headlines match this search."
+        } else {
+            "No articles in this selection."
         };
         frame.render_widget(
             Paragraph::new(message)
@@ -395,6 +437,9 @@ fn draw_articles(frame: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Text::from(lines))
         })
         .collect();
+    if let Some(selected) = state.selected() {
+        *state.offset_mut() = centered_article_offset(&heights, selected, height);
+    }
     let hint = Line::from(" Enter to read ").alignment(Alignment::Right);
     if active && selected_overflows && hint.width() <= usize::from(inner.width) {
         block = block.title_bottom(hint);
@@ -407,6 +452,30 @@ fn draw_articles(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
     app.article_list = state;
     app.article_heights = heights;
+}
+
+fn centered_article_offset(heights: &[usize], selected: usize, viewport: usize) -> usize {
+    // Center the whole highlight by terminal rows, snapping to an item boundary.
+    let spare = viewport - heights[selected];
+    let mut offset = selected;
+    let mut above = 0;
+    while offset > 0 {
+        let previous = heights[offset - 1];
+        if (2 * (above + previous)).abs_diff(spare) >= (2 * above).abs_diff(spare) {
+            break;
+        }
+        above += previous;
+        offset -= 1;
+    }
+
+    // Near the end, keep as much of the final page visible as fits.
+    let mut last_offset = heights.len();
+    let mut remaining = viewport;
+    while last_offset > 0 && heights[last_offset - 1] <= remaining {
+        last_offset -= 1;
+        remaining -= heights[last_offset];
+    }
+    offset.min(last_offset)
 }
 
 fn headline_lines(article: &Article, width: usize) -> Vec<Line<'_>> {
@@ -471,10 +540,10 @@ fn article_text(app: &App, width: usize) -> Vec<Line<'static>> {
             append_wrapped(&mut lines, body.trim_end(), width, Style::default());
         }
     } else {
-        let message = if app.search_query().0.trim().is_empty() {
-            "Select a feed or folder to browse its articles."
-        } else {
+        let message = if app.has_search_filter() {
             "No article to preview."
+        } else {
+            "Select a feed or folder to browse its articles."
         };
         append_wrapped(&mut lines, message, width, DIM);
     }
@@ -578,6 +647,50 @@ mod tests {
     }
 
     #[test]
+    fn article_navigation_centers_wrapped_highlights_and_stops_at_list_edges() {
+        let wrapped = "A headline that takes two rows in this window";
+        let titles = [
+            "Story 0", wrapped, "Story 2", wrapped, "Story 4", wrapped, "Story 6", wrapped,
+            "Story 8", wrapped, "Story 10", wrapped,
+        ];
+        let mut app = app_with_headlines(&titles);
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        let mut ui = Ui::default();
+        let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert_eq!(app.article_list.offset(), 0);
+
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Char('j'));
+            terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        }
+        let buffer = terminal.backend().buffer();
+        assert_eq!(app.article_list.selected(), Some(6));
+        assert!(row(buffer, 3, 23..54).starts_with("Story 4"));
+        assert!(row(buffer, 6, 21..54).starts_with("› Story 6"));
+        assert!(row(buffer, 9, 23..54).starts_with("Story 8"));
+
+        press(&mut app, KeyCode::Char('k'));
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(row(buffer, 6, 21..54).starts_with("› A headline"));
+        assert!(row(buffer, 8, 23..54).starts_with("Story 6"));
+
+        press(&mut app, KeyCode::Char('j'));
+        terminal.backend_mut().resize(100, 10);
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert!(row(terminal.backend().buffer(), 5, 21..54).starts_with("› Story 6"));
+
+        terminal.backend_mut().resize(100, 12);
+        press(&mut app, KeyCode::Char('G'));
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert_eq!(app.article_list.selected(), Some(titles.len() - 1));
+        let buffer = terminal.backend().buffer();
+        assert!(row(buffer, 3, 23..54).starts_with("Story 8"));
+        assert!(row(buffer, 7, 21..54).starts_with("› A headline"));
+    }
+
+    #[test]
     fn search_prompt_shows_query_and_empty_results() {
         let mut app = app_with_headlines(&["Winter weather", "Local news"]);
         let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
@@ -588,6 +701,7 @@ mod tests {
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(row(buffer, 28, 0..60).starts_with(" / 雪"));
+        assert!(row(buffer, 29, 0..60).contains("-phrase excludes"));
         assert!(row(buffer, 29, 0..60).contains("Esc cancel"));
         assert!(row(buffer, 8, 1..59).contains("No headlines match this search."));
 
@@ -608,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn newspaper_renders_separate_from_the_article_tab() {
+    fn newspaper_clicks_follow_visible_stories_without_affecting_articles() {
         use crate::newspaper::{Edition, Section, Story};
 
         let mut app = app_with_headlines(&["RSS headline"]);
@@ -619,14 +733,24 @@ mod tests {
         press(&mut app, '2');
         app.newspaper.edition = Some(Edition {
             model: "test-model".to_owned(),
-            article_count: 1,
+            article_count: 2,
             page_article_count: Some(1),
-            stories: vec![Story {
-                section: Section::Culture,
-                headline: "The library opens a reading room".to_owned(),
-                summary: "The new room is open to the public.".to_owned(),
-                sources: vec!["Test Gazette".to_owned()],
-            }],
+            stories: vec![
+                Story {
+                    section: Section::Culture,
+                    headline: "The library opens a reading room".to_owned(),
+                    summary: "The new room is open to the public. ".repeat(6),
+                    sources: vec!["Test Gazette".to_owned()],
+                    link: Some("https://example.com/library".to_owned()),
+                },
+                Story {
+                    section: Section::Culture,
+                    headline: "Museum adds a new exhibit".to_owned(),
+                    summary: "The gallery will be open every weekend.".to_owned(),
+                    sources: vec!["Test Gazette".to_owned()],
+                    link: Some("https://example.com/museum".to_owned()),
+                },
+            ],
         });
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -646,10 +770,55 @@ mod tests {
         }
         assert!(!screen.contains("RSS headline"));
 
+        let mouse = |column, row, kind| MouseEvent {
+            column,
+            row,
+            kind,
+            modifiers: KeyModifiers::NONE,
+        };
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let headline = (0..20)
+            .find(|&y| row(buffer, y, 0..70).contains("The library opens"))
+            .unwrap();
+        assert!(matches!(
+            ui.mouse(&mut app, mouse(2, headline, left)),
+            Some(KeyAction::Open(url)) if url.as_str() == "https://example.com/library"
+        ));
+        assert!(ui.mouse(&mut app, mouse(2, 0, left)).is_none());
+        assert!(
+            ui.mouse(
+                &mut app,
+                mouse(2, headline, MouseEventKind::Up(MouseButton::Left))
+            )
+            .is_none()
+        );
+
+        terminal.backend_mut().resize(120, 10);
+        press(&mut app, 'G');
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert!(app.newspaper.scroll > 0);
+        let gallery = (0..10)
+            .find(|&y| row(terminal.backend().buffer(), y, 0..120).contains("The gallery"))
+            .unwrap();
+        assert!(ui.mouse(&mut app, mouse(2, gallery, left)).is_none());
+        assert!(matches!(
+            ui.mouse(&mut app, mouse(16, gallery, left)),
+            Some(KeyAction::Open(url)) if url.as_str() == "https://example.com/museum"
+        ));
+
+        app.newspaper.edition.as_mut().unwrap().stories[1].link = None;
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert!(matches!(
+            ui.mouse(&mut app, mouse(16, gallery, left)),
+            Some(KeyAction::Continue)
+        ));
+        assert!(app.newspaper_status().contains("No valid article link"));
+
         press(&mut app, '1');
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
-        assert!((0..20).any(|y| row(buffer, y, 0..70).contains("RSS headline")));
+        assert!((0..10).any(|y| row(buffer, y, 0..120).contains("RSS headline")));
+        assert!(ui.mouse(&mut app, mouse(16, gallery, left)).is_none());
     }
 
     #[test]

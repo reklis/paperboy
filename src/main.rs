@@ -6,10 +6,13 @@ mod subscriptions;
 mod ui;
 
 use anyhow::{Context, Result, ensure};
-use app::{App, KeyAction};
+use app::{App, KeyAction, View};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    execute,
+};
 use ratatui::DefaultTerminal;
 use std::{
     env,
@@ -111,8 +114,31 @@ fn paperboy_dir(variable: &str, fallback: &str) -> Result<PathBuf> {
     Ok(home.join(fallback).join("paperboy"))
 }
 
+#[derive(Default)]
+struct MouseCapture(bool);
+
+impl MouseCapture {
+    fn set(&mut self, enabled: bool) -> io::Result<()> {
+        if enabled && !self.0 {
+            self.0 = true;
+            execute!(io::stdout(), EnableMouseCapture)?;
+        } else if !enabled && self.0 {
+            execute!(io::stdout(), DisableMouseCapture)?;
+            self.0 = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = self.set(false);
+    }
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut ui = ui::Ui::default();
+    let mut mouse = MouseCapture::default();
     // Keep ownership of the clipboard while running, as required by X11 and Wayland.
     let mut clipboard = None;
     let mut redraw = true;
@@ -120,31 +146,36 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         redraw |= app.poll_feeds();
         redraw |= app.newspaper.poll();
         if redraw {
+            mouse.set(app.view == View::Newspaper)?;
             terminal.draw(|frame| ui.draw(frame, app))?;
             redraw = false;
         }
         if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    match app.key(key) {
-                        KeyAction::Quit => return Ok(()),
-                        KeyAction::Continue => {}
-                        KeyAction::Open(url) => match open::that_detached(url.as_str()) {
-                            Ok(()) => app.set_notice("Sent article link to your default browser"),
-                            Err(err) => app.set_notice(format!("Could not open browser: {err}")),
-                        },
-                        KeyAction::Yank(url) => {
-                            match yank_url(&mut clipboard, terminal.backend_mut(), url.as_str()) {
-                                Ok(notice) => app.set_notice(notice),
-                                Err(err) => app.set_notice(format!("Could not copy URL: {err}")),
-                            }
-                        }
-                    }
+            let action = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => Some(app.key(key)),
+                Event::Mouse(event) => ui.mouse(app, event),
+                Event::Resize(..) => {
                     redraw = true;
+                    None
                 }
-                Event::Resize(..) => redraw = true,
-                _ => {}
+                _ => None,
+            };
+            let Some(action) = action else { continue };
+            match action {
+                KeyAction::Quit => return Ok(()),
+                KeyAction::Continue => {}
+                KeyAction::Open(url) => match open::that_detached(url.as_str()) {
+                    Ok(()) => app.set_notice("Sent article link to your default browser"),
+                    Err(err) => app.set_notice(format!("Could not open browser: {err}")),
+                },
+                KeyAction::Yank(url) => {
+                    match yank_url(&mut clipboard, terminal.backend_mut(), url.as_str()) {
+                        Ok(notice) => app.set_notice(notice),
+                        Err(err) => app.set_notice(format!("Could not copy URL: {err}")),
+                    }
+                }
             }
+            redraw = true;
         }
     }
 }

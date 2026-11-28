@@ -244,7 +244,27 @@ impl App {
     }
 
     pub fn newspaper_status(&self) -> String {
-        self.newspaper.status(&self.cache, self.refresh.is_some())
+        self.notice
+            .clone()
+            .unwrap_or_else(|| self.newspaper.status(&self.cache, self.refresh.is_some()))
+    }
+
+    pub fn open_newspaper_story(&mut self, index: usize) -> KeyAction {
+        self.awaiting_g = false;
+        let Some(story) = self
+            .newspaper
+            .edition
+            .as_ref()
+            .and_then(|edition| edition.stories.get(index))
+        else {
+            return KeyAction::Continue;
+        };
+        if let Some(url) = story.web_url() {
+            KeyAction::Open(url)
+        } else {
+            self.set_notice("No valid article link saved for this story");
+            KeyAction::Continue
+        }
     }
 
     pub fn selected_row(&self) -> &TreeRow {
@@ -278,10 +298,7 @@ impl App {
     fn selected_web_url(&self) -> Result<Url, &'static str> {
         let (article, _) = self.selected_article().ok_or("No article selected")?;
         let link = article.link.as_deref().ok_or("This article has no link")?;
-        Url::parse(link)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
-            .ok_or("This article has no valid HTTP(S) link")
+        feeds::web_url(link).ok_or("This article has no valid HTTP(S) link")
     }
 
     fn selected_key(&self) -> Option<ArticleKey> {
@@ -319,7 +336,8 @@ impl App {
 
     fn rebuild_articles(&mut self, keep: Option<ArticleKey>) {
         self.article_heights.clear();
-        let query = self.search_query().0.trim().to_lowercase();
+        let (phrase, exclude) = self.headline_filter();
+        let phrase = phrase.to_lowercase();
         self.articles = self
             .scope_urls
             .iter()
@@ -329,7 +347,8 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter(|(_, article)| {
-                        query.is_empty() || article.title.to_lowercase().contains(&query)
+                        phrase.is_empty()
+                            || (article.title.to_lowercase().contains(&phrase) != exclude)
                     })
                     .map(|(index, _)| (url.clone(), index))
             })
@@ -374,6 +393,18 @@ impl App {
             Some(input) => (&input.query, true),
             None => (&self.search, false),
         }
+    }
+
+    fn headline_filter(&self) -> (&str, bool) {
+        let query = self.search_query().0.trim();
+        match query.strip_prefix('-') {
+            Some(phrase) => (phrase.trim_start(), true),
+            None => (query, false),
+        }
+    }
+
+    pub fn has_search_filter(&self) -> bool {
+        !self.headline_filter().0.is_empty()
     }
 
     fn begin_search(&mut self) {
@@ -660,6 +691,37 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.search_query(), ("COM/A", false));
         assert_eq!(app.article_count(), 1);
+    }
+
+    #[test]
+    fn negative_search_excludes_a_whole_phrase_and_can_be_cleared() {
+        let mut app = test_app();
+        app.cache.get_mut(&app.urls[0]).unwrap().articles[0].title =
+            "Black Friday deals".to_owned();
+        app.cache.get_mut(&app.urls[1]).unwrap().articles[0].title =
+            "Black bears spotted on Friday".to_owned();
+        app.rebuild_articles(None);
+
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "-");
+        assert_eq!(app.article_count(), 2);
+        assert!(!app.has_search_filter());
+        type_query(&mut app, "BLACK friday");
+        assert_eq!(app.article_count(), 1);
+        assert_eq!(
+            app.selected_article().unwrap().0.title,
+            "Black bears spotted on Friday"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.article_count(), 2);
+        assert_eq!(app.article_list.selected(), Some(0));
+
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "- black friday ");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.article_count(), 1);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.article_count(), 2);
     }
 
     #[test]
