@@ -2,15 +2,34 @@
 
 Paperboy is a terminal RSS and Atom reader built in Rust with Ratatui. The left pane is your subscription tree, the middle pane lists articles from the selected feed or folder, and the right pane shows the selected article. Folders include articles from their subfolders, and **All feeds** shows everything. On narrow terminals the panes stack vertically.
 
-## Install from source
+## Install a prebuilt binary
 
-With Rust and Cargo installed, build the [latest release](https://github.com/reklis/paperboy/releases/latest) from its Git tag:
+Download an archive from the [latest GitHub release](https://github.com/reklis/paperboy/releases/latest). You don't need Rust or Cargo.
+
+| System | Archive |
+| --- | --- |
+| Linux, 64-bit Intel or AMD | `paperboy-linux-x86_64.tar.gz` |
+| Linux, ARM64 | `paperboy-linux-arm64.tar.gz` |
+| macOS, Apple silicon | `paperboy-macos-arm64.tar.gz` |
+| macOS, Intel | `paperboy-macos-x86_64.tar.gz` |
+
+Extract the archive and install the executable. For example, on 64-bit Intel/AMD Linux:
 
 ```sh
-cargo install --locked --git https://github.com/reklis/paperboy --tag v0.3.0
+tar -xzf paperboy-linux-x86_64.tar.gz
+mkdir -p "$HOME/.local/bin"
+install -m 755 paperboy-linux-x86_64/paperboy "$HOME/.local/bin/paperboy"
+"$HOME/.local/bin/paperboy" --version
+```
+
+Make sure `$HOME/.local/bin` is on your `PATH`, then import your subscriptions and start Paperboy:
+
+```sh
 paperboy import path/to/subscriptions.opml
 paperboy
 ```
+
+The release also includes `SHA256SUMS` and `paperboy-source.tar.gz` (the corresponding source with vendored dependencies).
 
 An OpenRouter key is only needed to generate Daily Newspaper editions, not to read RSS or Atom feeds.
 
