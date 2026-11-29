@@ -10,7 +10,10 @@ use app::{App, KeyAction, View};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Parser, Subcommand};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind,
+    },
     execute,
 };
 use ratatui::DefaultTerminal;
@@ -77,7 +80,7 @@ fn main() -> Result<()> {
                 "the reader needs an interactive terminal; use --help for other commands"
             );
             let cache = cache_dir()?.join("articles.json");
-            let mut app = App::new(load_subscriptions(&subscriptions)?, cache);
+            let mut app = App::new(load_subscriptions(&subscriptions)?, subscriptions, cache);
             if !cli.no_refresh {
                 app.refresh();
             }
@@ -151,7 +154,19 @@ impl Drop for MouseCapture {
     }
 }
 
+struct PasteMode;
+
+impl Drop for PasteMode {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+    }
+}
+
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    // Older Windows consoles don't support bracketed paste.
+    let _paste = execute!(io::stdout(), EnableBracketedPaste)
+        .ok()
+        .map(|()| PasteMode);
     let mut ui = ui::Ui::default();
     let mut mouse = MouseCapture::default();
     // Keep ownership of the clipboard while running, as required by X11 and Wayland.
@@ -169,6 +184,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             let action = match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => Some(app.key(key)),
                 Event::Mouse(event) => ui.mouse(app, event),
+                Event::Paste(text) => Some(app.paste(&text)),
                 Event::Resize(..) => {
                     redraw = true;
                     None

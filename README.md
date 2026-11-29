@@ -25,7 +25,7 @@ install -m 755 paperboy-linux-x86_64/paperboy "$HOME/.local/bin/paperboy"
 "$HOME/.local/bin/paperboy" --version
 ```
 
-Make sure `$HOME/.local/bin` is on your `PATH`, then import your subscriptions and start Paperboy:
+Make sure `$HOME/.local/bin` is on your `PATH`, then start Paperboy. If you already have an OPML file, you can import it first:
 
 ```sh
 paperboy import path/to/subscriptions.opml
@@ -57,7 +57,7 @@ cargo run --locked -- import path/to/subscriptions.opml
 cargo run --locked
 ```
 
-If subscriptions are already imported, just run `cargo run --locked`. Paperboy shows cached articles immediately and refreshes feeds in the background. Use `cargo run --locked -- --no-refresh` to browse without contacting feeds on startup. The preview shows the content the feed provides, which may be a summary rather than the full article.
+The import step is optional: you can start with `cargo run --locked` and [add feeds in the app](#subscriptions). Paperboy shows cached articles immediately and refreshes feeds in the background. Use `cargo run --locked -- --no-refresh` to browse without contacting feeds on startup. The preview shows the content the feed provides, which may be a summary rather than the full article.
 
 To install the `paperboy` command locally, run `cargo install --path . --locked`.
 
@@ -99,6 +99,16 @@ Search filters headlines as you type, ignoring case. Start the query with `-` to
 If no desktop clipboard is available, `y` sends the URL to the terminal clipboard via OSC 52. This works over SSH if the terminal (and multiplexer, if used) allows it.
 
 ## Subscriptions
+
+In the **Articles** tab, move focus to the **Feeds** pane with `h` or ←. Then use:
+
+| Key | Action |
+| --- | --- |
+| `a` | Add a feed. Enter a direct HTTP(S) RSS or Atom URL; Paperboy fetches it in the background. |
+| `f` | Create a folder. Enter its name and press `Enter`. |
+| `d` or `Delete` | Remove the selected feed or folder. Press `Enter` to confirm. |
+
+Deleting a folder also removes the feeds and subfolders inside it. Copies of a feed subscribed elsewhere are kept. To add a feed or folder at the top level, select **All feeds**. Select a folder to add inside it, or select a feed to add beside it. Press `Esc` to cancel any prompt. Changes are saved immediately and included in OPML exports.
 
 ```sh
 paperboy export backup.opml

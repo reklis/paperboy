@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, KeyAction, Pane, View},
+    app::{App, KeyAction, Pane, SubscriptionAction, SubscriptionDialog, View},
     feeds::{self, Article},
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -8,7 +8,9 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, HighlightSpacing, List, ListItem, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Paragraph, Wrap,
+    },
 };
 
 const ACCENT: Style = Style::new().fg(Color::Cyan);
@@ -17,6 +19,7 @@ const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const ARTICLE_MARKER: &str = "› ";
 const HELP_WIDE: &str = " h/l panes · j/k move · / search · o open · y yank · gg/G · ^u/^d page · Enter · r refresh · q quit";
 const HELP_NARROW: &str = " / search · o open · y yank · h/l panes · j/k move\n gg/G · ^u/^d page · Enter fold/read · r refresh · q quit";
+const FEEDS_HELP: &str = " a add feed · f new folder · d delete · Enter fold · j/k move · l next pane · r refresh · q quit";
 const NEWSPAPER_HELP: &str = " h/l edition · t today · Enter generate/update · j/k scroll · click story to open · r refresh · q quit";
 
 #[derive(Default)]
@@ -44,7 +47,14 @@ impl Ui {
         let area = frame.area();
         let stacked = area.width < 72;
         let newspaper = app.view == View::Newspaper;
-        let help = if newspaper { NEWSPAPER_HELP } else { HELP_WIDE };
+        let feeds_active = app.focus == Pane::Feeds;
+        let help = if newspaper {
+            NEWSPAPER_HELP
+        } else if feeds_active {
+            FEEDS_HELP
+        } else {
+            HELP_WIDE
+        };
         let footer_height = if usize::from(area.width) < Span::raw(help).width() {
             2
         } else {
@@ -102,6 +112,11 @@ impl Ui {
         let (query, editing) = app.search_query();
         if editing || !query.is_empty() {
             draw_search(frame, footer, query, editing);
+        } else if feeds_active {
+            frame.render_widget(
+                Paragraph::new(help).style(DIM).wrap(Wrap { trim: true }),
+                footer,
+            );
         } else {
             let help = if footer_height == 2 {
                 HELP_NARROW
@@ -109,6 +124,9 @@ impl Ui {
                 HELP_WIDE
             };
             frame.render_widget(Paragraph::new(help).style(DIM), footer);
+        }
+        if let Some(dialog) = &app.subscription_dialog {
+            draw_subscription_dialog(frame, dialog);
         }
     }
 
@@ -305,7 +323,78 @@ fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool) {
         )
     };
     frame.render_widget(hint, hint_area);
-    let prefix = Span::styled(" / ", ACCENT);
+    draw_input(frame, prompt, " / ", query, editing);
+}
+
+fn draw_subscription_dialog(frame: &mut Frame, dialog: &SubscriptionDialog) {
+    let screen = frame.area();
+    let width = screen.width.min(68);
+    let height = screen.height.min(7);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let (title, prefix, hint) = match dialog.action {
+        SubscriptionAction::AddFeed => (
+            " Add feed ",
+            " Feed URL: ",
+            " Enter add · Esc cancel · ^u clear",
+        ),
+        SubscriptionAction::NewFolder => (
+            " New folder ",
+            " Folder name: ",
+            " Enter create · Esc cancel · ^u clear",
+        ),
+        SubscriptionAction::Unsubscribe => (" Unsubscribe ", "", " Enter unsubscribe · Esc cancel"),
+        SubscriptionAction::DeleteFolder => (" Delete folder ", "", " Enter delete · Esc cancel"),
+    };
+    let block = pane(title, true);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let context = if dialog.action.is_removal() {
+        format!(" {}", feeds::one_line(&dialog.context))
+    } else {
+        format!(" In: {}", feeds::one_line(&dialog.context))
+    };
+    let line = |offset| Rect {
+        y: inner.y + offset,
+        height: 1,
+        ..inner
+    };
+    frame.render_widget(Line::styled(context, DIM), line(0));
+    if inner.height > 1 {
+        if let Some(warning) = dialog.warning {
+            frame.render_widget(Line::styled(format!(" {warning}"), BOLD), line(1));
+        } else if !prefix.is_empty() {
+            draw_input(frame, line(1), prefix, &dialog.input, true);
+        }
+    }
+    if inner.height > 2 {
+        frame.render_widget(Line::styled(hint, DIM), line(inner.height - 1));
+    }
+    if let Some(error) = &dialog.error
+        && inner.height > 3
+    {
+        frame.render_widget(
+            Paragraph::new(format!(" {}", feeds::one_line(error)))
+                .style(Style::new().fg(Color::Red))
+                .wrap(Wrap { trim: true }),
+            Rect {
+                height: inner.height - 3,
+                ..line(2)
+            },
+        );
+    }
+}
+
+fn draw_input(frame: &mut Frame, prompt: Rect, prefix: &str, value: &str, editing: bool) {
+    let prefix = Span::styled(prefix, ACCENT);
     let prefix_width = prefix.width() as u16;
     frame.render_widget(prefix, prompt);
     if prompt.width <= prefix_width {
@@ -316,11 +405,11 @@ fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool) {
         width: prompt.width - prefix_width,
         ..prompt
     };
-    // Leave a column for the cursor, and keep the end of long queries visible.
+    // Leave a column for the cursor, and keep the end of long inputs visible.
     let line = Line::raw(if editing {
-        format!("{query} ")
+        format!("{value} ")
     } else {
-        query.to_owned()
+        value.to_owned()
     });
     let columns = line.width();
     let line = if editing && columns > usize::from(input.width) {
@@ -364,7 +453,7 @@ fn draw_feeds(frame: &mut Frame, app: &mut App, area: Rect) {
             "◆ "
         } else if row.url.is_some() {
             "• "
-        } else if app.expanded.contains(&index) {
+        } else if app.folder_expanded(index) {
             "▾ "
         } else {
             "▸ "
@@ -373,11 +462,11 @@ fn draw_feeds(frame: &mut Frame, app: &mut App, area: Rect) {
         ListItem::new(Line::from(vec![
             Span::raw(indent),
             Span::styled(prefix, DIM),
-            Span::raw(row.label.as_str()),
+            Span::raw(feeds::one_line(app.row_label(index))),
         ]))
     });
     let list = List::new(items)
-        .block(pane(" Feeds ", active))
+        .block(pane(" Feeds [a/f/d] ", active))
         .highlight_style(selection(active));
     frame.render_stateful_widget(list, area, &mut app.feed_list);
 }
@@ -603,7 +692,7 @@ mod tests {
             )]),
         )
         .unwrap();
-        let mut app = App::new(Opml::load(&opml).unwrap(), cache);
+        let mut app = App::new(Opml::load(&opml).unwrap(), opml, cache);
         app.focus = Pane::Articles;
         app
     }
@@ -688,6 +777,80 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(row(buffer, 3, 23..54).starts_with("Story 8"));
         assert!(row(buffer, 7, 21..54).starts_with("› A headline"));
+    }
+
+    #[test]
+    fn feeds_pane_advertises_actions_and_renders_subscription_dialogs() {
+        let mut app = app_with_headlines(&["Local news"]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        let mut ui = Ui::default();
+        let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        let screen = |terminal: &Terminal<TestBackend>| {
+            (0..24)
+                .map(|y| row(terminal.backend().buffer(), y, 0..60))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        press(&mut app, KeyCode::Char('h'));
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("a add feed · f new folder · d delete"));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let content = screen(&terminal);
+        for text in [
+            "Add feed",
+            "In: All feeds",
+            "Feed URL:",
+            "Enter a valid HTTP(S) feed URL",
+            "Esc cancel",
+        ] {
+            assert!(content.contains(text), "missing {text}");
+        }
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Delete);
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let content = screen(&terminal);
+        assert!(content.contains("Test (https://example.com/rss)"));
+        assert!(content.contains("Enter unsubscribe · Esc cancel"));
+    }
+
+    #[test]
+    fn confirms_that_deleting_a_folder_removes_its_contents() {
+        use crate::subscriptions::Outline;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut opml = Opml::default();
+        let mut folder = Outline::folder("News".to_owned());
+        folder
+            .children
+            .push(Outline::feed("https://example.com/rss".to_owned()));
+        opml.body.outlines.push(folder);
+        let mut app = App::new(
+            opml,
+            dir.path().join("subscriptions.opml"),
+            dir.path().join("cache.json"),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        let mut ui = Ui::default();
+        for code in [KeyCode::Down, KeyCode::Delete] {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let dialog = (8..15)
+            .map(|y| row(buffer, y, 0..60))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [
+            "Delete folder",
+            "News",
+            "Also removes all feeds and subfolders inside.",
+            "Enter delete · Esc cancel",
+        ] {
+            assert!(dialog.contains(text), "missing {text}");
+        }
     }
 
     #[test]

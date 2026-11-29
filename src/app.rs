@@ -3,7 +3,8 @@ use crate::{
     newspaper::Newspaper,
     subscriptions::{Opml, Outline},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use anyhow::{Context, Result, ensure};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use reqwest::Url;
 use std::{
@@ -34,10 +35,40 @@ pub enum View {
 }
 
 pub struct TreeRow {
-    pub label: String,
+    label: String,
     pub depth: usize,
     pub url: Option<String>,
+    path: Vec<usize>,
     end: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionAction {
+    AddFeed,
+    NewFolder,
+    Unsubscribe,
+    DeleteFolder,
+}
+
+impl SubscriptionAction {
+    pub fn is_removal(self) -> bool {
+        matches!(self, Self::Unsubscribe | Self::DeleteFolder)
+    }
+}
+
+pub struct SubscriptionDialog {
+    pub action: SubscriptionAction,
+    pub context: String,
+    pub input: String,
+    pub warning: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+struct Refresh {
+    results: Receiver<FeedResult>,
+    total: usize,
+    processed: usize,
+    failed: usize,
 }
 
 pub enum KeyAction {
@@ -61,13 +92,16 @@ pub struct App {
     pub focus: Pane,
     pub tree: Vec<TreeRow>,
     pub visible: Vec<usize>,
-    pub expanded: HashSet<usize>,
+    expanded: HashSet<Vec<usize>>,
     pub feed_list: ListState,
     pub article_list: ListState,
     pub preview_scroll: usize,
     pub preview_revision: u64,
     pub heights: [usize; 3],
     pub article_heights: Vec<usize>,
+    opml: Opml,
+    subscriptions_path: PathBuf,
+    pub subscription_dialog: Option<SubscriptionDialog>,
     urls: Vec<String>,
     scope_urls: HashSet<String>,
     articles: Vec<(String, usize)>,
@@ -75,8 +109,8 @@ pub struct App {
     cache_path: PathBuf,
     cache_dirty: bool,
     errors: HashMap<String, String>,
-    refresh: Option<Receiver<FeedResult>>,
-    processed: usize,
+    refresh: Option<Refresh>,
+    pending_refresh: Vec<String>,
     status: String,
     notice: Option<String>,
     search: String,
@@ -85,10 +119,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(opml: Opml, cache_path: PathBuf) -> Self {
-        let mut urls: Vec<String> = opml.feed_urls().into_iter().map(str::to_owned).collect();
-        urls.sort_unstable();
-        urls.dedup();
+    pub fn new(opml: Opml, subscriptions_path: PathBuf, cache_path: PathBuf) -> Self {
+        let urls = subscription_urls(&opml);
         let (mut cache, cache_error) = match feeds::load_cache(&cache_path) {
             Ok(cache) => (cache, false),
             Err(_) => (Cache::new(), true),
@@ -102,16 +134,7 @@ impl App {
             "Showing cached articles · press r to refresh"
         }
         .to_owned();
-        let mut tree = vec![TreeRow {
-            label: "All feeds".to_owned(),
-            depth: 0,
-            url: None,
-            end: 0,
-        }];
-        for outline in &opml.body.outlines {
-            add_row(&mut tree, outline, 0);
-        }
-        tree[0].end = tree.len();
+        let tree = build_tree(&opml);
         let mut app = Self {
             view: View::Articles,
             newspaper: Newspaper::new(cache_path.with_file_name("newspaper")),
@@ -125,6 +148,9 @@ impl App {
             preview_revision: 0,
             heights: [1; 3],
             article_heights: Vec::new(),
+            opml,
+            subscriptions_path,
+            subscription_dialog: None,
             scope_urls: urls.iter().cloned().collect(),
             urls,
             articles: Vec::new(),
@@ -133,7 +159,7 @@ impl App {
             cache_dirty: false,
             errors: HashMap::new(),
             refresh: None,
-            processed: 0,
+            pending_refresh: Vec::new(),
             status,
             notice: None,
             search: String::new(),
@@ -149,30 +175,50 @@ impl App {
         if self.refresh.is_some() || self.urls.is_empty() {
             return;
         }
-        match feeds::refresh(self.urls.clone()) {
-            Ok(receiver) => {
-                self.errors.clear();
-                self.processed = 0;
-                self.refresh = Some(receiver);
+        self.pending_refresh.clear();
+        self.start_refresh(self.urls.clone());
+    }
+
+    fn start_refresh(&mut self, urls: Vec<String>) {
+        let total = urls.len();
+        match feeds::refresh(urls) {
+            Ok(results) => {
+                self.refresh = Some(Refresh {
+                    results,
+                    total,
+                    processed: 0,
+                    failed: 0,
+                });
             }
             Err(err) => self.status = format!("Could not start refresh: {err}"),
         }
     }
 
     pub fn poll_feeds(&mut self) -> bool {
-        let Some(receiver) = &self.refresh else {
-            return false;
-        };
-        let previous = self.processed;
-        let mut rebuild = false;
-        let mut done = false;
+        if self.refresh.is_none() {
+            if self.pending_refresh.is_empty() {
+                return false;
+            }
+            let urls = std::mem::take(&mut self.pending_refresh);
+            self.start_refresh(urls);
+            return true;
+        }
         let selection = self.selected_key();
-        loop {
-            match receiver.try_recv() {
+        let refresh = self.refresh.as_mut().unwrap();
+        let previous = refresh.processed;
+        let mut rebuild = false;
+        let done = loop {
+            match refresh.results.try_recv() {
                 Ok((url, result)) => {
-                    self.processed += 1;
+                    refresh.processed += 1;
+                    refresh.failed += usize::from(result.is_err());
+                    // A refresh may have started before this subscription was removed.
+                    if self.urls.binary_search(&url).is_err() {
+                        continue;
+                    }
                     match result {
                         Ok(feed) => {
+                            self.errors.remove(&url);
                             rebuild |= self.scope_urls.contains(&url);
                             self.cache.insert(url, feed);
                             self.cache_dirty = true;
@@ -182,34 +228,32 @@ impl App {
                         }
                     }
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    done = true;
-                    break;
-                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
-        }
+        };
+        let changed = previous != refresh.processed;
         if rebuild {
             self.rebuild_articles(selection);
         }
         if done {
-            self.refresh = None;
+            let refresh = self.refresh.take().unwrap();
             self.status = format!(
                 "{} of {} feeds updated",
-                self.processed - self.errors.len(),
-                self.urls.len()
+                refresh.processed - refresh.failed,
+                refresh.total,
             );
-            if self.processed != self.urls.len() {
+            if refresh.processed != refresh.total {
                 self.status.push_str(" · refresh interrupted");
-            } else if !self.errors.is_empty() {
+            } else if refresh.failed != 0 {
                 self.status
-                    .push_str(&format!(" · {} failed", self.errors.len()));
+                    .push_str(&format!(" · {} failed", refresh.failed));
             }
             if self.flush_cache().is_err() {
                 self.status.push_str(" · could not save article cache");
             }
         }
-        done || previous != self.processed
+        done || changed
     }
 
     pub fn flush_cache(&mut self) -> anyhow::Result<()> {
@@ -227,10 +271,10 @@ impl App {
     pub fn status(&self) -> String {
         if let Some(notice) = &self.notice {
             notice.clone()
-        } else if self.refresh.is_some() {
-            format!("Refreshing feeds {}/{}", self.processed, self.urls.len())
+        } else if let Some(refresh) = &self.refresh {
+            format!("Refreshing feeds {}/{}", refresh.processed, refresh.total)
         } else if self.urls.is_empty() {
-            "No subscriptions · run paperboy import <file.opml>".to_owned()
+            "No subscriptions · press a in Feeds to add one, or import an OPML file".to_owned()
         } else if let Some(error) = self
             .selected_row()
             .url
@@ -269,6 +313,20 @@ impl App {
 
     pub fn selected_row(&self) -> &TreeRow {
         &self.tree[self.selected_node()]
+    }
+
+    pub fn folder_expanded(&self, index: usize) -> bool {
+        self.expanded.contains(&self.tree[index].path)
+    }
+
+    pub fn row_label(&self, index: usize) -> &str {
+        let row = &self.tree[index];
+        row.url
+            .as_ref()
+            .filter(|url| **url == row.label)
+            .and_then(|url| self.cache.get(url))
+            .map(|feed| feed.title.as_str())
+            .unwrap_or(&row.label)
     }
 
     fn selected_node(&self) -> usize {
@@ -311,7 +369,7 @@ impl App {
         let mut index = 0;
         while let Some(row) = self.tree.get(index) {
             self.visible.push(index);
-            index = if index == 0 || self.expanded.contains(&index) || row.url.is_some() {
+            index = if index == 0 || self.folder_expanded(index) || row.url.is_some() {
                 index + 1
             } else {
                 row.end
@@ -382,10 +440,216 @@ impl App {
         if index == 0 || self.tree[index].url.is_some() || self.tree[index].end == index + 1 {
             return;
         }
-        if !self.expanded.remove(&index) {
-            self.expanded.insert(index);
+        let path = &self.tree[index].path;
+        if !self.expanded.remove(path) {
+            self.expanded.insert(path.clone());
         }
         self.rebuild_tree();
+    }
+
+    fn subscription_destination(&self) -> usize {
+        let index = self.selected_node();
+        let row = &self.tree[index];
+        if row.url.is_none() {
+            return index;
+        }
+        let (_, parent) = row.path.split_last().unwrap();
+        self.tree[..index]
+            .iter()
+            .rposition(|row| row.url.is_none() && parent.starts_with(&row.path))
+            .unwrap_or(0)
+    }
+
+    fn begin_subscription_removal(&mut self) {
+        let index = self.selected_node();
+        let row = &self.tree[index];
+        let action = if index == 0 {
+            self.set_notice("Select a feed or folder to remove");
+            return;
+        } else if row.url.is_none() {
+            SubscriptionAction::DeleteFolder
+        } else if row.end != index + 1 {
+            self.set_notice("Cannot unsubscribe from a feed with nested entries");
+            return;
+        } else {
+            SubscriptionAction::Unsubscribe
+        };
+        self.begin_subscription_edit(action);
+    }
+
+    fn begin_subscription_edit(&mut self, action: SubscriptionAction) {
+        let index = if action.is_removal() {
+            self.selected_node()
+        } else {
+            self.subscription_destination()
+        };
+        let row = &self.tree[index];
+        let label = self.row_label(index);
+        let context = match (action, &row.url) {
+            (SubscriptionAction::Unsubscribe, Some(url)) if url != label => {
+                format!("{label} ({url})")
+            }
+            _ => label.to_owned(),
+        };
+        self.subscription_dialog = Some(SubscriptionDialog {
+            action,
+            context,
+            input: String::new(),
+            warning: (action == SubscriptionAction::DeleteFolder && row.end > index + 1)
+                .then_some("Also removes all feeds and subfolders inside."),
+            error: None,
+        });
+    }
+
+    fn edit_subscription(&mut self, key: KeyEvent) {
+        let dialog = self.subscription_dialog.as_mut().unwrap();
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('u') && !dialog.action.is_removal() {
+                dialog.input.clear();
+                dialog.error = None;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.subscription_dialog = None,
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                let mut dialog = self.subscription_dialog.take().unwrap();
+                if let Err(err) = self.apply_subscription_edit(dialog.action, dialog.input.trim()) {
+                    dialog.error = Some(format!("{err:#}"));
+                    self.subscription_dialog = Some(dialog);
+                }
+            }
+            KeyCode::Backspace if !dialog.action.is_removal() => {
+                dialog.input.pop();
+                dialog.error = None;
+            }
+            KeyCode::Char(c) if !c.is_control() && !dialog.action.is_removal() => {
+                dialog.input.push(c);
+                dialog.error = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) -> KeyAction {
+        let text = feeds::one_line(text.trim());
+        if let Some(dialog) = &mut self.subscription_dialog {
+            if !dialog.action.is_removal() {
+                dialog.input.push_str(&text);
+                dialog.error = None;
+            }
+        } else if let Some(input) = &mut self.search_input {
+            input.query.push_str(&text);
+            self.rebuild_articles(self.selected_key());
+        }
+        KeyAction::Continue
+    }
+
+    fn apply_subscription_edit(&mut self, action: SubscriptionAction, input: &str) -> Result<()> {
+        let mut opml = self.opml.clone();
+        let mut added_url = None;
+        let mut removed_path = None;
+        let selection = if action.is_removal() {
+            let path = &self.selected_row().path;
+            let (&index, parent) = path.split_last().unwrap();
+            opml.children_mut(parent).remove(index);
+            removed_path = Some(path.clone());
+            parent.to_vec()
+        } else {
+            let outline = match action {
+                SubscriptionAction::AddFeed => {
+                    let url = subscription_url(input).context("Enter a valid HTTP(S) feed URL")?;
+                    ensure!(
+                        !self
+                            .urls
+                            .iter()
+                            .any(|s| subscription_url(s).as_ref() == Some(&url)),
+                        "Already subscribed to this feed"
+                    );
+                    let url = url.to_string();
+                    added_url = Some(url.clone());
+                    Outline::feed(url)
+                }
+                SubscriptionAction::NewFolder => {
+                    ensure!(!input.is_empty(), "Enter a folder name");
+                    Outline::folder(input.to_owned())
+                }
+                SubscriptionAction::Unsubscribe | SubscriptionAction::DeleteFolder => {
+                    unreachable!()
+                }
+            };
+            let mut path = self.tree[self.subscription_destination()].path.clone();
+            let children = opml.children_mut(&path);
+            path.push(children.len());
+            children.push(outline);
+            path
+        };
+        opml.save(&self.subscriptions_path)
+            .context("Could not save subscriptions")?;
+
+        if let Some(path) = removed_path {
+            let (&index, parent) = path.split_last().unwrap();
+            self.expanded = self
+                .expanded
+                .drain()
+                .filter_map(|mut expanded| {
+                    if expanded.starts_with(&path) {
+                        return None;
+                    }
+                    // Later siblings and their descendants shift up.
+                    if expanded.starts_with(parent)
+                        && let Some(sibling) = expanded.get_mut(parent.len())
+                        && *sibling > index
+                    {
+                        *sibling -= 1;
+                    }
+                    Some(expanded)
+                })
+                .collect();
+        }
+        for len in 1..selection.len() {
+            self.expanded.insert(selection[..len].to_vec());
+        }
+        self.tree = build_tree(&opml);
+        self.opml = opml;
+        self.urls = subscription_urls(&self.opml);
+        let cached = self.cache.len();
+        self.cache
+            .retain(|url, _| self.urls.binary_search(url).is_ok());
+        let pruned = self.cache.len() != cached;
+        self.cache_dirty |= pruned;
+        self.errors
+            .retain(|url, _| self.urls.binary_search(url).is_ok());
+        self.pending_refresh
+            .retain(|url| self.urls.binary_search(url).is_ok());
+        if let Some(url) = added_url {
+            self.pending_refresh.push(url);
+        }
+        self.rebuild_tree();
+        self.feed_list.select(
+            self.visible
+                .iter()
+                .position(|&index| self.tree[index].path == selection),
+        );
+        self.select_scope();
+        // A feed may have been removed while the cache was otherwise idle.
+        let mut message = match action {
+            SubscriptionAction::AddFeed => "Feed added",
+            SubscriptionAction::NewFolder => "Folder created",
+            SubscriptionAction::Unsubscribe => "Unsubscribed",
+            SubscriptionAction::DeleteFolder => "Folder deleted",
+        }
+        .to_owned();
+        if pruned && self.flush_cache().is_err() {
+            message.push_str(" · could not save article cache");
+        }
+        if action == SubscriptionAction::AddFeed {
+            // Don't mask refresh progress or an error fetching the new feed.
+            self.status = message;
+        } else {
+            self.set_notice(message);
+        }
+        Ok(())
     }
 
     pub fn search_query(&self) -> (&str, bool) {
@@ -453,6 +717,10 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return KeyAction::Quit;
         }
+        if self.subscription_dialog.is_some() {
+            self.edit_subscription(key);
+            return KeyAction::Continue;
+        }
         if self.search_input.is_some() {
             self.edit_search(key);
             return KeyAction::Continue;
@@ -516,6 +784,17 @@ impl App {
             KeyCode::Char('g') => self.awaiting_g = true,
             KeyCode::Home => self.jump(0),
             KeyCode::Char('G') | KeyCode::End => self.jump(usize::MAX),
+            KeyCode::Char('a' | 'f' | 'd') | KeyCode::Delete
+                if self.focus == Pane::Feeds && key.kind == KeyEventKind::Press =>
+            {
+                match key.code {
+                    KeyCode::Char('a') => self.begin_subscription_edit(SubscriptionAction::AddFeed),
+                    KeyCode::Char('f') => {
+                        self.begin_subscription_edit(SubscriptionAction::NewFolder)
+                    }
+                    _ => self.begin_subscription_removal(),
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') if self.focus == Pane::Feeds => {
                 self.toggle_folder()
             }
@@ -584,18 +863,50 @@ impl App {
     }
 }
 
-fn add_row(rows: &mut Vec<TreeRow>, outline: &Outline, depth: usize) {
-    let index = rows.len();
-    rows.push(TreeRow {
-        label: feeds::one_line(outline.label()),
-        depth,
-        url: outline.feed_url().map(str::to_owned),
-        end: 0,
-    });
-    for child in &outline.children {
-        add_row(rows, child, depth + 1);
+fn subscription_urls(opml: &Opml) -> Vec<String> {
+    let mut urls: Vec<_> = opml.feed_urls().into_iter().map(str::to_owned).collect();
+    urls.sort_unstable();
+    urls.dedup();
+    urls
+}
+
+fn subscription_url(input: &str) -> Option<Url> {
+    if input.chars().any(char::is_whitespace) {
+        return None;
     }
-    rows[index].end = rows.len();
+    let mut url = feeds::web_url(input)?;
+    url.set_fragment(None);
+    Some(url)
+}
+
+fn build_tree(opml: &Opml) -> Vec<TreeRow> {
+    let mut rows = vec![TreeRow {
+        label: "All feeds".to_owned(),
+        depth: 0,
+        url: None,
+        path: Vec::new(),
+        end: 0,
+    }];
+    add_rows(&mut rows, &opml.body.outlines, &mut Vec::new());
+    rows[0].end = rows.len();
+    rows
+}
+
+fn add_rows(rows: &mut Vec<TreeRow>, outlines: &[Outline], path: &mut Vec<usize>) {
+    for (child, outline) in outlines.iter().enumerate() {
+        let index = rows.len();
+        path.push(child);
+        rows.push(TreeRow {
+            label: outline.label().to_owned(),
+            depth: path.len() - 1,
+            url: outline.feed_url().map(str::to_owned),
+            path: path.clone(),
+            end: 0,
+        });
+        add_rows(rows, &outline.children, path);
+        rows[index].end = rows.len();
+        path.pop();
+    }
 }
 
 #[cfg(test)]
@@ -608,7 +919,11 @@ mod tests {
         std::fs::write(&path, r#"<opml><body><outline text="Folder">
           <outline text="Nested"><outline text="Yes" xmlUrl="https://example.com/a"/></outline></outline>
           <outline text="No" xmlUrl="https://example.com/b"/></body></opml>"#).unwrap();
-        let mut app = App::new(Opml::load(&path).unwrap(), dir.path().join("cache.json"));
+        let mut app = App::new(
+            Opml::load(&path).unwrap(),
+            path,
+            dir.path().join("cache.json"),
+        );
         assert_eq!(app.visible.len(), 3);
         for url in app.urls.clone() {
             let article = Article {
@@ -639,6 +954,259 @@ mod tests {
         for c in text.chars() {
             assert!(matches!(press(app, KeyCode::Char(c)), KeyAction::Continue));
         }
+    }
+
+    #[test]
+    fn creates_folders_and_adds_subscriptions_to_the_selected_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/subscriptions.opml");
+        let cache = dir.path().join("cache.json");
+        let mut app = App::new(Opml::default(), path.clone(), cache.clone());
+        assert!(app.status().contains("press a in Feeds"));
+
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.subscription_dialog.as_ref().unwrap().error.as_deref(),
+            Some("Enter a folder name")
+        );
+        type_query(&mut app, "News & notes");
+        press(&mut app, KeyCode::Enter);
+        let saved = Opml::load(&path).unwrap();
+        assert_eq!(saved.body.outlines[0].label(), "News & notes");
+        assert!(saved.body.outlines[0].children.is_empty());
+        assert_eq!(app.selected_row().label, "News & notes");
+
+        press(&mut app, KeyCode::Char('a'));
+        type_query(&mut app, "file:///tmp/feed.xml");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.subscription_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("HTTP(S)")
+        );
+        assert!(Opml::load(&path).unwrap().feed_urls().is_empty());
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let url = "https://example.com/feed?a=1&b=2";
+        app.paste(&format!("{url}\n"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_row().url.as_deref(), Some(url));
+        assert_eq!(app.selected_row().depth, 1);
+        assert_eq!(app.pending_refresh, [url]);
+
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(
+            app.subscription_dialog.as_ref().unwrap().context,
+            "News & notes"
+        );
+        type_query(&mut app, "Local");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_row().label, "Local");
+        press(&mut app, KeyCode::Char('a'));
+        app.paste("https://EXAMPLE.COM/feed?a=1&b=2#rss");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.subscription_dialog.as_ref().unwrap().error.as_deref(),
+            Some("Already subscribed to this feed")
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.selected_row().label, "Local");
+
+        let saved = Opml::load(&path).unwrap();
+        let children = &saved.body.outlines[0].children;
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].feed_url(), Some(url));
+        assert_eq!(children[1].label(), "Local");
+        let reopened = App::new(saved, path, cache);
+        assert_eq!(reopened.urls, [url]);
+    }
+
+    #[test]
+    fn unsubscribe_confirms_and_keeps_remaining_folders_and_duplicate_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subscriptions.opml");
+        let cache = dir.path().join("cache.json");
+        let url = "https://example.com/rss";
+        let mut opml = Opml::default();
+        opml.body.outlines = vec![
+            Outline::feed(url.to_owned()),
+            Outline::folder("Other".to_owned()),
+        ];
+        opml.children_mut(&[1]).push(Outline::feed(url.to_owned()));
+        opml.save(&path).unwrap();
+        let mut app = App::new(opml, path.clone(), cache.clone());
+        let feed = || feeds::Feed {
+            title: "Portal".to_owned(),
+            articles: Vec::new(),
+        };
+        app.cache.insert(url.to_owned(), feed());
+        assert_eq!(app.row_label(1), "Portal");
+
+        press(&mut app, KeyCode::Char('d')); // All feeds is not a subscription.
+        assert!(app.subscription_dialog.is_none());
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Enter); // Expand Other.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Delete);
+        assert!(app.subscription_dialog.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(Opml::load(&path).unwrap().feed_urls(), [url; 2]);
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_row().label, "All feeds");
+        assert_eq!(app.visible.len(), 3); // Other remains expanded after shifting up.
+        assert!(app.folder_expanded(1));
+        assert_eq!(Opml::load(&path).unwrap().feed_urls(), [url]);
+        assert!(app.cache.contains_key(url));
+
+        let (sender, results) = std::sync::mpsc::channel();
+        app.refresh = Some(Refresh {
+            results,
+            total: 1,
+            processed: 0,
+            failed: 0,
+        });
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_row().label, "Other");
+        assert!(app.urls.is_empty());
+        assert!(app.scope_urls.is_empty());
+        assert!(app.cache.is_empty());
+        assert!(Opml::load(&path).unwrap().feed_urls().is_empty());
+        assert!(feeds::load_cache(&cache).unwrap().is_empty());
+
+        sender.send((url.to_owned(), Ok(feed()))).unwrap();
+        drop(sender);
+        assert!(app.poll_feeds());
+        assert!(app.cache.is_empty());
+    }
+
+    #[test]
+    fn deletes_folders_and_their_contents_without_affecting_other_subscriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subscriptions.opml");
+        let cache_path = dir.path().join("cache.json");
+        let shared = "https://example.com/shared";
+        let unique = "https://example.com/unique";
+        let mut opml = Opml::default();
+        opml.body
+            .outlines
+            .push(Outline::folder("Parent".to_owned()));
+        opml.children_mut(&[0])
+            .extend(["Remove", "Keep", "Empty"].map(|name| Outline::folder(name.to_owned())));
+        opml.children_mut(&[0, 0]).extend([
+            Outline::folder("Nested".to_owned()),
+            Outline::feed(unique.to_owned()),
+        ]);
+        opml.children_mut(&[0, 1])
+            .push(Outline::folder("Collapsed".to_owned()));
+        for parent in [[0, 0, 0], [0, 1, 0]] {
+            opml.children_mut(&parent)
+                .push(Outline::feed(shared.to_owned()));
+        }
+        opml.save(&path).unwrap();
+        let cache = [shared, unique]
+            .into_iter()
+            .map(|url| {
+                (
+                    url.to_owned(),
+                    feeds::Feed {
+                        title: url.to_owned(),
+                        articles: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        feeds::save_cache(&cache_path, &cache).unwrap();
+        let mut app = App::new(opml, path.clone(), cache_path.clone());
+        app.pending_refresh
+            .extend([shared.to_owned(), unique.to_owned()]);
+        let select = |app: &mut App, label: &str| {
+            let position = app
+                .visible
+                .iter()
+                .position(|&index| app.row_label(index) == label)
+                .unwrap();
+            app.jump(position);
+        };
+        for label in ["Parent", "Remove", "Nested", "Keep"] {
+            select(&mut app, label);
+            press(&mut app, KeyCode::Enter);
+        }
+        select(&mut app, "Remove");
+        press(&mut app, KeyCode::Delete);
+        let dialog = app.subscription_dialog.as_ref().unwrap();
+        assert!(dialog.action == SubscriptionAction::DeleteFolder);
+        assert!(dialog.warning.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            Opml::load(&path).unwrap().feed_urls(),
+            [shared, unique, shared]
+        );
+        assert_eq!(app.selected_row().label, "Remove");
+
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_row().label, "Parent");
+        assert_eq!(app.status(), "Folder deleted");
+        let labels: Vec<_> = app
+            .visible
+            .iter()
+            .map(|&index| app.row_label(index))
+            .collect();
+        assert_eq!(
+            labels,
+            ["All feeds", "Parent", "Keep", "Collapsed", "Empty"]
+        );
+        assert_eq!(Opml::load(&path).unwrap().feed_urls(), [shared]);
+        assert_eq!(app.pending_refresh, [shared]);
+        let saved_cache = feeds::load_cache(&cache_path).unwrap();
+        assert_eq!(saved_cache.len(), 1);
+        assert!(saved_cache.contains_key(shared));
+
+        select(&mut app, "Empty");
+        press(&mut app, KeyCode::Delete);
+        assert!(app.subscription_dialog.as_ref().unwrap().warning.is_none());
+        press(&mut app, KeyCode::Enter);
+        let saved = Opml::load(&path).unwrap();
+        let children = &saved.body.outlines[0].children;
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].label(), "Keep");
+    }
+
+    #[test]
+    fn subscriptions_only_change_after_a_successful_save_and_when_feeds_are_focused() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be replaced by the OPML file.
+        let mut app = App::new(
+            Opml::default(),
+            dir.path().to_owned(),
+            dir.path().join("cache.json"),
+        );
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.subscription_dialog.is_none());
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('a'));
+        type_query(&mut app, "https://example.com/feed");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.subscription_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("Could not save subscriptions")
+        );
+        assert!(app.opml.body.outlines.is_empty());
+        assert!(app.pending_refresh.is_empty());
+        assert_eq!(app.tree.len(), 1);
     }
 
     #[test]

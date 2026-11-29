@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename = "opml")]
 pub struct Opml {
     #[serde(rename = "@version", default = "opml_version")]
@@ -12,19 +12,19 @@ pub struct Opml {
     pub body: Body,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Head {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Body {
     #[serde(rename = "outline", default)]
     pub outlines: Vec<Outline>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Outline {
     #[serde(rename = "@text", skip_serializing_if = "Option::is_none")]
     text: Option<String>,
@@ -98,6 +98,14 @@ impl Opml {
         Ok(xml)
     }
 
+    pub fn children_mut(&mut self, parent: &[usize]) -> &mut Vec<Outline> {
+        let mut children = &mut self.body.outlines;
+        for &index in parent {
+            children = &mut children[index].children;
+        }
+        children
+    }
+
     pub fn feed_urls(&self) -> Vec<&str> {
         let mut urls = Vec::new();
         for outline in &self.body.outlines {
@@ -108,6 +116,26 @@ impl Opml {
 }
 
 impl Outline {
+    pub fn folder(name: String) -> Self {
+        Self {
+            text: Some(name),
+            title: None,
+            kind: None,
+            xml_url: None,
+            html_url: None,
+            description: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn feed(url: String) -> Self {
+        Self {
+            kind: Some("rss".to_owned()),
+            xml_url: Some(url.clone()),
+            ..Self::folder(url)
+        }
+    }
+
     pub fn feed_url(&self) -> Option<&str> {
         self.xml_url
             .as_deref()
