@@ -174,6 +174,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut redraw = true;
     loop {
         redraw |= app.poll_feeds();
+        redraw |= app.poll_page();
         redraw |= app.newspaper.poll();
         if redraw {
             mouse.set(app.view == View::Newspaper)?;

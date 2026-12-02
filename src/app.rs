@@ -1,4 +1,5 @@
 use crate::{
+    article_page,
     feeds::{self, Article, Cache, FeedResult},
     newspaper::Newspaper,
     subscriptions::{Opml, Outline},
@@ -71,6 +72,11 @@ struct Refresh {
     failed: usize,
 }
 
+struct PageFetch {
+    key: ArticleKey,
+    result: Receiver<Result<String>>,
+}
+
 pub enum KeyAction {
     Continue,
     Quit,
@@ -111,6 +117,9 @@ pub struct App {
     errors: HashMap<String, String>,
     refresh: Option<Refresh>,
     pending_refresh: Vec<String>,
+    fetched_pages: HashMap<ArticleKey, String>,
+    show_fetched_page: HashSet<ArticleKey>,
+    page_fetch: Option<PageFetch>,
     status: String,
     notice: Option<String>,
     search: String,
@@ -160,6 +169,9 @@ impl App {
             errors: HashMap::new(),
             refresh: None,
             pending_refresh: Vec::new(),
+            fetched_pages: HashMap::new(),
+            show_fetched_page: HashSet::new(),
+            page_fetch: None,
             status,
             notice: None,
             search: String::new(),
@@ -256,6 +268,94 @@ impl App {
         done || changed
     }
 
+    pub fn poll_page(&mut self) -> bool {
+        let Some(fetch) = self.page_fetch.as_ref() else {
+            return false;
+        };
+        let outcome = match fetch.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(anyhow::anyhow!("page fetch stopped unexpectedly")))
+            }
+        };
+        let fetch = self.page_fetch.take().unwrap();
+        if self.urls.binary_search(&fetch.key.0).is_err() {
+            return true;
+        }
+        let selected = self.selected_key().as_ref() == Some(&fetch.key);
+        match outcome.unwrap() {
+            Ok(markdown) => {
+                self.fetched_pages.insert(fetch.key.clone(), markdown);
+                self.show_fetched_page.insert(fetch.key);
+                if selected {
+                    self.invalidate_preview(true);
+                    self.set_notice("Loaded full article · press Enter for RSS preview");
+                }
+            }
+            Err(err) => {
+                if selected {
+                    self.invalidate_preview(false);
+                    self.set_notice(format!("Could not fetch page: {err:#}"));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn selected_article_page(&self) -> Option<&str> {
+        let key = self.selected_key()?;
+        if !self.show_fetched_page.contains(&key) {
+            return None;
+        }
+        self.fetched_pages.get(&key).map(String::as_str)
+    }
+
+    pub fn is_fetching_selected_page(&self) -> bool {
+        self.page_fetch
+            .as_ref()
+            .is_some_and(|fetch| self.selected_key().as_ref() == Some(&fetch.key))
+    }
+
+    fn toggle_article_page(&mut self) {
+        let Some(key) = self.selected_key() else {
+            self.set_notice("No article selected");
+            return;
+        };
+        if self
+            .page_fetch
+            .as_ref()
+            .is_some_and(|fetch| fetch.key == key)
+        {
+            self.set_notice("Already fetching article page…");
+            return;
+        }
+        if self.fetched_pages.contains_key(&key) {
+            if !self.show_fetched_page.remove(&key) {
+                self.show_fetched_page.insert(key);
+                self.set_notice("Showing full article · press Enter for RSS preview");
+            } else {
+                self.set_notice("Showing RSS preview · press Enter for full article");
+            }
+            self.invalidate_preview(true);
+            return;
+        }
+        let url = match self.selected_web_url() {
+            Ok(url) => url,
+            Err(notice) => {
+                self.set_notice(notice);
+                return;
+            }
+        };
+        match article_page::fetch_markdown_async(url) {
+            Ok(result) => {
+                self.page_fetch = Some(PageFetch { key, result });
+                self.invalidate_preview(false);
+            }
+            Err(err) => self.set_notice(format!("Could not fetch page: {err:#}")),
+        }
+    }
+
     pub fn flush_cache(&mut self) -> anyhow::Result<()> {
         if self.cache_dirty {
             feeds::save_cache(&self.cache_path, &self.cache)?;
@@ -271,6 +371,8 @@ impl App {
     pub fn status(&self) -> String {
         if let Some(notice) = &self.notice {
             notice.clone()
+        } else if self.is_fetching_selected_page() {
+            "Fetching article page…".to_owned()
         } else if let Some(refresh) = &self.refresh {
             format!("Refreshing feeds {}/{}", refresh.processed, refresh.total)
         } else if self.urls.is_empty() {
@@ -622,6 +724,10 @@ impl App {
             .retain(|url, _| self.urls.binary_search(url).is_ok());
         self.pending_refresh
             .retain(|url| self.urls.binary_search(url).is_ok());
+        self.fetched_pages
+            .retain(|(url, _), _| self.urls.binary_search(url).is_ok());
+        self.show_fetched_page
+            .retain(|(url, _)| self.urls.binary_search(url).is_ok());
         if let Some(url) = added_url {
             self.pending_refresh.push(url);
         }
@@ -799,6 +905,9 @@ impl App {
                 self.toggle_folder()
             }
             KeyCode::Enter if self.focus == Pane::Articles => self.focus = Pane::Preview,
+            KeyCode::Enter if self.focus == Pane::Preview && key.kind == KeyEventKind::Press => {
+                self.toggle_article_page()
+            }
             _ => {}
         }
         KeyAction::Continue
@@ -1393,5 +1502,57 @@ mod tests {
         app.cache.get_mut(article_url).unwrap().articles[0].link = Some(target.to_owned());
         app.focus = Pane::Preview;
         assert!(matches!(press(&mut app, open), KeyAction::Open(url) if url.as_str() == target));
+    }
+
+    #[test]
+    fn enter_in_preview_fetches_and_toggles_full_article_page() {
+        let mut app = test_app();
+        app.focus = Pane::Preview;
+
+        // Missing link reports notice.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status(), "This article has no link");
+
+        // Private/local link is rejected cleanly.
+        let feed_url = "https://example.com/a";
+        app.cache.get_mut(feed_url).unwrap().articles[0].link =
+            Some("http://127.0.0.1/private".to_owned());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.status().contains("Could not fetch page:"));
+        assert!(!app.is_fetching_selected_page());
+
+        // Simulate a background page fetch completing for the selected article.
+        let key = app.selected_key().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        app.notice = None;
+        app.page_fetch = Some(PageFetch {
+            key: key.clone(),
+            result: receiver,
+        });
+        assert!(app.is_fetching_selected_page());
+        assert_eq!(app.status(), "Fetching article page…");
+        app.preview_scroll = 12;
+
+        // Pressing Enter while already fetching does not duplicate work.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status(), "Already fetching article page…");
+
+        sender.send(Ok("# Full Story\n\nComplete text.".to_owned())).unwrap();
+        assert!(app.poll_page());
+        assert!(!app.is_fetching_selected_page());
+        assert_eq!(app.preview_scroll, 0);
+        assert_eq!(
+            app.selected_article_page(),
+            Some("# Full Story\n\nComplete text.")
+        );
+
+        // Pressing Enter again toggles back to RSS preview, and again returns to web content.
+        press(&mut app, KeyCode::Enter);
+        assert!(app.selected_article_page().is_none());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.selected_article_page(),
+            Some("# Full Story\n\nComplete text.")
+        );
     }
 }

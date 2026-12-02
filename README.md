@@ -86,6 +86,7 @@ Editions are saved in the `newspaper` subfolder of the [cache folder](#config-an
 | `Ctrl+u` / `Ctrl+d` | Move half a page (`PageUp` / `PageDown` for a full page) |
 | `Enter` / `Space` | Expand or collapse the selected folder |
 | `Enter` in the article list | Focus the preview |
+| `Enter` in the article pane | Fetch and render the article's web page as Markdown (press again to toggle back to the RSS preview) |
 | `/` | Search headlines in the current feed or folder |
 | `Enter` / `Esc` while searching | Keep the filter / cancel editing |
 | `Esc` after applying a search | Clear the filter |

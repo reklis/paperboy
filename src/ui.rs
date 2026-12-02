@@ -20,6 +20,7 @@ const ARTICLE_MARKER: &str = "› ";
 const HELP_WIDE: &str = " h/l panes · j/k move · / search · o open · y yank · gg/G · ^u/^d page · Enter · r refresh · q quit";
 const HELP_NARROW: &str = " / search · o open · y yank · h/l panes · j/k move\n gg/G · ^u/^d page · Enter fold/read · r refresh · q quit";
 const FEEDS_HELP: &str = " a add feed · f new folder · d delete · Enter fold · j/k move · l next pane · r refresh · q quit";
+const PREVIEW_HELP: &str = " Enter fetch/toggle page · j/k scroll · gg/G · ^u/^d page · o open · y yank · h prev pane · q quit";
 const NEWSPAPER_HELP: &str = " h/l edition · t today · Enter generate/update · j/k scroll · click story to open · r refresh · q quit";
 
 #[derive(Default)]
@@ -48,10 +49,13 @@ impl Ui {
         let stacked = area.width < 72;
         let newspaper = app.view == View::Newspaper;
         let feeds_active = app.focus == Pane::Feeds;
+        let preview_active = app.focus == Pane::Preview;
         let help = if newspaper {
             NEWSPAPER_HELP
         } else if feeds_active {
             FEEDS_HELP
+        } else if preview_active {
+            PREVIEW_HELP
         } else {
             HELP_WIDE
         };
@@ -112,7 +116,7 @@ impl Ui {
         let (query, editing) = app.search_query();
         if editing || !query.is_empty() {
             draw_search(frame, footer, query, editing);
-        } else if feeds_active {
+        } else if feeds_active || preview_active {
             frame.render_widget(
                 Paragraph::new(help).style(DIM).wrap(Wrap { trim: true }),
                 footer,
@@ -131,7 +135,14 @@ impl Ui {
     }
 
     fn draw_preview(&mut self, frame: &mut Frame, app: &mut App, area: Rect) {
-        let mut block = pane(" Article ", app.focus == Pane::Preview);
+        let title = if app.is_fetching_selected_page() {
+            " Article · loading… "
+        } else if app.selected_article_page().is_some() {
+            " Article · web "
+        } else {
+            " Article "
+        };
+        let mut block = pane(title, app.focus == Pane::Preview);
         let inner = block.inner(area);
         let width = inner.width as usize;
         let height = inner.height as usize;
@@ -601,32 +612,36 @@ fn article_text(app: &App, width: usize) -> Vec<Line<'static>> {
             append_wrapped(&mut lines, link, width, ACCENT);
         }
         lines.push(Line::default());
-        let body: String = article
-            .body
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .collect();
-        if body.trim().is_empty() {
-            append_wrapped(
-                &mut lines,
-                "This feed did not include any article text.",
-                width,
-                DIM,
-            );
-        } else if article.is_html {
-            match feeds::html_text(&body, width) {
-                Ok(text) if !text.trim().is_empty() => {
-                    append_wrapped(&mut lines, text.trim_end(), width, Style::default())
-                }
-                _ => append_wrapped(
+        if let Some(markdown) = app.selected_article_page() {
+            append_markdown(&mut lines, markdown, width);
+        } else {
+            let body: String = article
+                .body
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            if body.trim().is_empty() {
+                append_wrapped(
                     &mut lines,
-                    "No text preview available for this item.",
+                    "This feed did not include any article text.",
                     width,
                     DIM,
-                ),
+                );
+            } else if article.is_html {
+                match feeds::html_text(&body, width) {
+                    Ok(text) if !text.trim().is_empty() => {
+                        append_wrapped(&mut lines, text.trim_end(), width, Style::default())
+                    }
+                    _ => append_wrapped(
+                        &mut lines,
+                        "No text preview available for this item.",
+                        width,
+                        DIM,
+                    ),
+                }
+            } else {
+                append_wrapped(&mut lines, body.trim_end(), width, Style::default());
             }
-        } else {
-            append_wrapped(&mut lines, body.trim_end(), width, Style::default());
         }
     } else {
         let message = if app.has_search_filter() {
@@ -651,6 +666,109 @@ fn append_wrapped(lines: &mut Vec<Line<'static>>, contents: &str, width: usize, 
             .into_iter()
             .map(|s| Line::styled(s.into_owned(), style)),
     );
+}
+
+fn append_markdown(lines: &mut Vec<Line<'static>>, markdown: &str, width: usize) {
+    let contents: String = markdown
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    let contents = contents.replace('\t', "    ");
+    let mut in_code_block = false;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block {
+            let code_width = width.saturating_sub(2).max(1);
+            for wrapped in textwrap::wrap(raw_line, code_width) {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", DIM),
+                    Span::styled(wrapped.into_owned(), DIM),
+                ]));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            lines.push(Line::default());
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            lines.push(Line::styled("─".repeat(width.min(40)), DIM));
+            continue;
+        }
+        if let Some((level, heading)) = parse_heading(trimmed) {
+            let style = if level <= 2 {
+                ACCENT.add_modifier(Modifier::BOLD)
+            } else {
+                BOLD
+            };
+            append_wrapped(lines, heading, width, style);
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            let quote = quote.trim_start();
+            let quote_width = width.saturating_sub(2).max(1);
+            for wrapped in textwrap::wrap(quote, quote_width) {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", DIM),
+                    Span::styled(wrapped.into_owned(), DIM),
+                ]));
+            }
+            continue;
+        }
+        if let Some((prefix, body)) = parse_list_item(raw_line) {
+            let indent = " ".repeat(Span::raw(prefix.as_str()).width().min(width.saturating_sub(1)));
+            let options = textwrap::Options::new(width)
+                .initial_indent(&prefix)
+                .subsequent_indent(&indent);
+            lines.extend(
+                textwrap::wrap(body, options)
+                    .into_iter()
+                    .map(|s| Line::raw(s.into_owned())),
+            );
+            continue;
+        }
+        append_wrapped(lines, raw_line, width, Style::default());
+    }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let mut chars = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && chars.clone().count() >= 2 && chars.all(|c| c == first)
+}
+
+fn parse_heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = line[level..].strip_prefix(' ')?;
+    let rest = rest.trim().trim_end_matches('#').trim_end();
+    (!rest.is_empty()).then_some((level, rest))
+}
+
+fn parse_list_item(line: &str) -> Option<(String, &str)> {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let indent = &line[..indent_len.min(8)];
+    let rest = &line[indent_len..];
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(body) = rest.strip_prefix(marker) {
+            return Some((format!("{indent}• "), body.trim_start()));
+        }
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(after) = rest[digits..].strip_prefix(". ")
+    {
+        return Some((format!("{indent}{}. ", &rest[..digits]), after.trim_start()));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1029,5 +1147,34 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(row(buffer, 3, 21..54).starts_with("› very long headline"));
         assert!(row(buffer, 6, 20..55).contains("Enter to read"));
+    }
+
+    #[test]
+    fn preview_renders_markdown_and_advertises_page_fetch_hint() {
+        let mut app = app_with_headlines(&["Story"]);
+        app.focus = Pane::Preview;
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut ui = Ui::default();
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let screen = |terminal: &Terminal<TestBackend>| {
+            (0..20)
+                .map(|y| row(terminal.backend().buffer(), y, 0..100))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(screen(&terminal).contains("Enter fetch/toggle page"));
+
+        let mut lines = Vec::new();
+        append_markdown(
+            &mut lines,
+            "# Heading\n\n> Quoted line\n\n- Bullet item\n\n```\nlet x = 1;\n```\n\n---",
+            40,
+        );
+        let rendered: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert!(rendered.iter().any(|l| l == "Heading"));
+        assert!(rendered.iter().any(|l| l == "│ Quoted line"));
+        assert!(rendered.iter().any(|l| l == "• Bullet item"));
+        assert!(rendered.iter().any(|l| l == "│ let x = 1;"));
+        assert!(rendered.iter().any(|l| l.starts_with("───")));
     }
 }

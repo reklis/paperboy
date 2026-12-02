@@ -1,13 +1,24 @@
 use crate::feeds;
+use anyhow::{Context, Result, bail, ensure};
 use dom_smoothie::{Config, Readability, TextMode};
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::{Client, Url, dns, header, redirect};
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::Duration,
+};
 
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MIN_TEXT_CHARS: usize = 180;
 const MAX_TEXT_CHARS: usize = 4_000;
+const MAX_MARKDOWN_CHARS: usize = 200_000;
 
 pub fn client() -> reqwest::Result<Client> {
     Client::builder()
@@ -31,37 +42,74 @@ pub fn client() -> reqwest::Result<Client> {
 
 pub async fn fetch(client: &Client, link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
-    if !allowed_url(&url) {
-        return None;
-    }
+    let (_, html) = fetch_html(client, url).await.ok()?;
+    extract_text(&html)
+}
+
+pub fn fetch_markdown_async(url: Url) -> Result<Receiver<Result<String>>> {
+    ensure!(
+        allowed_url(&url),
+        "Only public HTTP(S) pages on standard ports can be fetched"
+    );
+    let client = client().context("could not build HTTP client")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("article-fetch".to_owned())
+        .spawn(move || {
+            let result = runtime.block_on(fetch_markdown(&client, url));
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
+}
+
+pub async fn fetch_markdown(client: &Client, url: Url) -> Result<String> {
+    let (final_url, html) = fetch_html(client, url).await?;
+    extract_markdown(&html, Some(final_url.as_str()))
+        .context("could not extract readable content from page")
+}
+
+async fn fetch_html(client: &Client, url: Url) -> Result<(Url, String)> {
+    ensure!(
+        allowed_url(&url),
+        "Only public HTTP(S) pages on standard ports can be fetched"
+    );
     let mut response = client
         .get(url)
         .header(header::ACCEPT, "text/html, application/xhtml+xml")
         .send()
         .await
-        .ok()?;
-    if !response.status().is_success()
-        || response.content_length().unwrap_or(0) > MAX_PAGE_BYTES as u64
-    {
-        return None;
+        .map_err(reqwest::Error::without_url)?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("HTTP {status}");
     }
+    let final_url = response.url().clone();
+    ensure!(
+        response.content_length().unwrap_or(0) <= MAX_PAGE_BYTES as u64,
+        "page is too large"
+    );
 
     let content_type = response
         .headers()
-        .get(header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?;
-    let encoding = html_encoding(content_type)?;
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .context("page did not specify a content type")?;
+    let encoding = html_encoding(content_type).context("page is not HTML")?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_PAGE_BYTES {
-            return None;
-        }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        ensure!(body.len() + chunk.len() <= MAX_PAGE_BYTES, "page is too large");
         body.extend_from_slice(&chunk);
     }
     // The decoder also recognizes a BOM and lets it override the HTTP charset.
     let (html, _, _) = encoding.decode(&body);
-    extract_text(&html)
+    Ok((final_url, html.into_owned()))
 }
 
 fn html_encoding(content_type: &str) -> Option<&'static Encoding> {
@@ -100,6 +148,52 @@ fn extract_text(html: &str) -> Option<String> {
         .take(MAX_TEXT_CHARS)
         .collect();
     (text.chars().count() >= MIN_TEXT_CHARS).then_some(text)
+}
+
+fn extract_markdown(html: &str, url: Option<&str>) -> Option<String> {
+    let config = Config {
+        max_elements_to_parse: 30_000,
+        disable_json_ld: true,
+        text_mode: TextMode::Markdown,
+        strict_visibility: true,
+        ..Config::default()
+    };
+    let extracted = Readability::new(html, url, Some(config))
+        .ok()
+        .and_then(|mut readability| readability.parse().ok())
+        .map(|article| clean_markdown(&article.text_content))
+        .filter(|md| !md.is_empty());
+    extracted.or_else(|| {
+        let fallback = html2text::config::plain()
+            .allow_width_overflow()
+            .string_from_read(html.as_bytes(), 80)
+            .ok()?;
+        let cleaned = clean_markdown(&fallback);
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
+}
+
+fn clean_markdown(raw: &str) -> String {
+    let mut out = String::new();
+    let mut blank_run = 0usize;
+    for line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            if !out.is_empty() {
+                blank_run += 1;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            if blank_run > 0 {
+                out.push('\n');
+            }
+        }
+        blank_run = 0;
+        out.push_str(trimmed);
+    }
+    out.chars().take(MAX_MARKDOWN_CHARS).collect()
 }
 
 fn allowed_url(url: &Url) -> bool {
@@ -244,5 +338,41 @@ mod tests {
                 .block_on(PublicDns.resolve("localhost".parse().unwrap()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn extracts_markdown_preserving_structure_and_falling_back_for_short_pages() {
+        let html = r#"
+            <html><head><title>Library reopens</title></head><body>
+            <nav><a href="/">Site navigation</a></nav>
+            <article>
+                <h1>Library reopens</h1>
+                <p>The library reopened on Tuesday after a year of construction. The new wing adds space for community meetings, and the reading room will now stay open until nine on weekday evenings.</p>
+                <h2>Highlights</h2>
+                <ul>
+                    <li>Extended weekday hours</li>
+                    <li><a href="/workshops">Free community workshops</a></li>
+                </ul>
+                <blockquote>Reading is for everyone.</blockquote>
+                <script>hiddenScript()</script>
+            </article>
+            <footer>Site footer</footer>
+            </body></html>"#;
+        let md = extract_markdown(html, Some("https://example.com/news/library")).unwrap();
+        assert!(md.contains("reopened on Tuesday"));
+        assert!(md.contains("## Highlights") || md.contains("Highlights"));
+        assert!(md.contains("Extended weekday hours"));
+        assert!(md.contains("https://example.com/workshops"));
+        assert!(md.contains("Reading is for everyone."));
+        for noise in ["Site navigation", "hiddenScript", "Site footer"] {
+            assert!(!md.contains(noise), "unexpected {noise} in {md}");
+        }
+
+        // Short page without an article wrapper falls back cleanly.
+        let short = extract_markdown("<html><body><p>Short note.</p></body></html>", None).unwrap();
+        assert!(short.contains("Short note."));
+
+        // Private/local URLs are rejected before spawning a fetch.
+        assert!(fetch_markdown_async(Url::parse("http://127.0.0.1/article").unwrap()).is_err());
     }
 }
