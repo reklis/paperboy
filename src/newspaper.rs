@@ -1,20 +1,21 @@
 use crate::{
     article_page, config_dir,
     feeds::{self, Article, Cache},
+    openrouter::{self, Config},
     subscriptions::write_atomic,
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::{StreamExt, stream};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
-    env, fs, io,
-    path::{Path, PathBuf},
+    fs, io,
+    path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, SystemTime},
@@ -288,55 +289,6 @@ fn daily_articles(cache: &Cache, day: NaiveDate) -> impl Iterator<Item = (&str, 
     })
 }
 
-struct Config {
-    key: String,
-    model: String,
-}
-
-impl Config {
-    fn load() -> Result<Self> {
-        let path = config_dir()?.join(".env");
-        Self::load_from(
-            &path,
-            env::var("OPENROUTER_API_KEY").ok(),
-            env::var("PAPERBOY_NEWSPAPER_MODEL").ok(),
-        )
-    }
-
-    fn load_from(path: &Path, mut key: Option<String>, mut model: Option<String>) -> Result<Self> {
-        if key.is_none() || model.is_none() {
-            match dotenvy::from_path_iter(path) {
-                Ok(vars) => {
-                    for var in vars {
-                        // A dotenv parse error can include a line containing the API key.
-                        let (name, value) =
-                            var.map_err(|_| anyhow!("Could not parse {}", path.display()))?;
-                        match name.as_str() {
-                            "OPENROUTER_API_KEY" if key.is_none() => key = Some(value),
-                            "PAPERBOY_NEWSPAPER_MODEL" if model.is_none() => model = Some(value),
-                            _ => {}
-                        }
-                    }
-                }
-                Err(err) if err.not_found() => {}
-                Err(err) => {
-                    return Err(err).with_context(|| format!("Could not read {}", path.display()));
-                }
-            }
-        }
-        let key = key.filter(|key| !key.trim().is_empty()).with_context(|| {
-            format!(
-                "Set OPENROUTER_API_KEY in the environment or {}",
-                path.display()
-            )
-        })?;
-        let model = model
-            .filter(|model| !model.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        Ok(Self { key, model })
-    }
-}
-
 #[derive(Serialize)]
 struct SourceArticle {
     id: usize,
@@ -405,16 +357,16 @@ fn prepare_article(
 }
 
 fn generate(day: NaiveDate, articles: Vec<(String, Article)>) -> Result<Edition> {
-    let config = Config::load()?;
+    let config = Config::load(
+        &config_dir()?.join(".env"),
+        "PAPERBOY_NEWSPAPER_MODEL",
+        DEFAULT_MODEL,
+    )?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = openrouter::client(Duration::from_secs(90))?;
         let page_client = article_page::client().context("Could not start publisher fetches")?;
         let mut stories = Vec::new();
         let mut page_article_count = 0;
@@ -452,7 +404,8 @@ async fn edit_batch(
     articles: &[SourceArticle],
 ) -> Result<Vec<Story>> {
     let input = serde_json::to_string(&json!({"date_utc": day, "articles": articles}))?;
-    let content = complete_json(client, config, EDITOR_PROMPT, &input).await?;
+    let content =
+        openrouter::complete_json(client, config, EDITOR_PROMPT, &input, &OUTPUT_BUDGETS).await?;
     parse_stories(&content, articles)
 }
 
@@ -477,7 +430,8 @@ async fn consolidate_stories(
         })
         .collect();
     let input = serde_json::to_string(&json!({"drafts": drafts}))?;
-    let plan = complete_json(client, config, MERGE_PROMPT, &input).await?;
+    let plan =
+        openrouter::complete_json(client, config, MERGE_PROMPT, &input, &OUTPUT_BUDGETS).await?;
     apply_story_merges(&plan, stories)
 }
 
@@ -545,114 +499,6 @@ fn apply_story_merges(plan: &str, stories: Vec<Story>) -> Result<Vec<Story>> {
     Ok(slots.into_iter().flatten().collect())
 }
 
-async fn complete_json(
-    client: &Client,
-    config: &Config,
-    prompt: &str,
-    input: &str,
-) -> Result<String> {
-    request_complete_draft(async |max_tokens| {
-        request_draft(client, config, prompt, input, max_tokens).await
-    })
-    .await
-}
-
-async fn request_draft(
-    client: &Client,
-    config: &Config,
-    prompt: &str,
-    input: &str,
-    max_tokens: u32,
-) -> Result<Completion> {
-    let response = client
-        .post("https://openrouter.ai/api/v1/chat/completions")
-        .bearer_auth(&config.key)
-        .json(&json!({
-            "model": config.model,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": input},
-            ],
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-            "provider": {"require_parameters": true},
-        }))
-        .send()
-        .await
-        .map_err(|err| {
-            if err.is_timeout() {
-                anyhow!("OpenRouter request timed out")
-            } else {
-                anyhow!("OpenRouter request failed")
-            }
-        })?;
-    match response.status() {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            bail!("OpenRouter rejected the API key or model access")
-        }
-        StatusCode::PAYMENT_REQUIRED => bail!("OpenRouter reported insufficient credits"),
-        StatusCode::TOO_MANY_REQUESTS => bail!("OpenRouter rate limit reached; try again later"),
-        status => ensure!(status.is_success(), "OpenRouter returned HTTP {status}"),
-    }
-    response
-        .json()
-        .await
-        .map_err(|_| anyhow!("Invalid response from OpenRouter"))
-}
-
-async fn request_complete_draft(
-    mut request: impl AsyncFnMut(u32) -> Result<Completion>,
-) -> Result<String> {
-    for budget in OUTPUT_BUDGETS {
-        let completion = request(budget).await?;
-        ensure!(
-            completion.error.is_none(),
-            "OpenRouter's model provider reported an error"
-        );
-        let choice = completion
-            .choices
-            .into_iter()
-            .next()
-            .context("OpenRouter did not return a draft")?;
-        match choice.finish_reason.as_deref() {
-            Some("stop") => {
-                return choice
-                    .message
-                    .and_then(|message| message.content)
-                    .filter(|content| !content.trim().is_empty())
-                    .context("OpenRouter returned no story text");
-            }
-            // Discard the partial JSON and retry only this batch with more output room.
-            Some("length") => continue,
-            Some("content_filter") => bail!("OpenRouter's model provider filtered the draft"),
-            Some("error") => bail!("OpenRouter's model provider reported an error"),
-            Some("tool_calls" | "function_call") => {
-                bail!("OpenRouter returned an unexpected tool call")
-            }
-            _ => bail!("OpenRouter returned an unknown completion status"),
-        }
-    }
-    bail!("OpenRouter hit the output limit even after a retry")
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    #[serde(default)]
-    choices: Vec<CompletionChoice>,
-    error: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct CompletionChoice {
-    finish_reason: Option<String>,
-    message: Option<CompletionMessage>,
-}
-
-#[derive(Deserialize)]
-struct CompletionMessage {
-    content: Option<String>,
-}
-
 fn parse_stories(text: &str, articles: &[SourceArticle]) -> Result<Vec<Story>> {
     #[derive(Deserialize)]
     struct Draft {
@@ -706,96 +552,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_config_file_and_prefers_environment_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".env");
-        fs::write(
-            &path,
-            "OPENROUTER_API_KEY=file-key\nPAPERBOY_NEWSPAPER_MODEL=openrouter/free\n",
-        )
-        .unwrap();
-
-        let config = Config::load_from(&path, None, None).unwrap();
-        assert_eq!(config.key, "file-key");
-        assert_eq!(config.model, "openrouter/free");
-
-        let config = Config::load_from(&path, Some("env-key".to_owned()), None).unwrap();
-        assert_eq!(config.key, "env-key");
-        assert_eq!(config.model, "openrouter/free");
-
-        let config = Config::load_from(&path, None, Some("env-model".to_owned())).unwrap();
-        assert_eq!(config.key, "file-key");
-        assert_eq!(config.model, "env-model");
-    }
-
-    #[test]
-    fn config_file_is_optional_and_errors_do_not_expose_secrets() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".env");
-        let config = Config::load_from(&path, Some("env-key".to_owned()), None).unwrap();
-        assert_eq!(config.model, DEFAULT_MODEL);
-
-        let error = Config::load_from(&path, None, None).err().unwrap();
-        assert!(error.to_string().contains(&*path.to_string_lossy()));
-
-        fs::write(&path, "OPENROUTER_API_KEY='fake-secret\n").unwrap();
-        let error = Config::load_from(&path, None, None).err().unwrap();
-        assert!(error.to_string().contains("Could not parse"));
-        assert!(!format!("{error:#}").contains("fake-secret"));
-    }
-
-    fn completion(reason: &str, text: &str) -> Completion {
-        serde_json::from_value(json!({"choices": [{
-            "finish_reason": reason,
-            "message": {"content": text},
-        }]}))
-        .unwrap()
-    }
-
-    #[test]
-    fn retries_truncated_drafts_once_with_more_output_room() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let mut budgets = Vec::new();
-        let draft = runtime
-            .block_on(request_complete_draft(async |budget| {
-                budgets.push(budget);
-                Ok(if budgets.len() == 1 {
-                    completion("length", r#"{"stories":["#)
-                } else {
-                    completion("stop", "complete draft")
-                })
-            }))
-            .unwrap();
-        assert_eq!(budgets, OUTPUT_BUDGETS);
-        assert_eq!(draft, "complete draft");
-
-        let error = runtime
-            .block_on(request_complete_draft(async |_| {
-                Ok(completion("length", "partial response"))
-            }))
-            .unwrap_err();
-        assert!(error.to_string().contains("output limit"));
-    }
-
-    #[test]
-    fn reports_provider_filtering_without_retrying() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let mut requests = 0;
-        let error = runtime
-            .block_on(request_complete_draft(async |_| {
-                requests += 1;
-                Ok(completion("content_filter", ""))
-            }))
-            .unwrap_err();
-        assert_eq!(requests, 1);
-        assert!(error.to_string().contains("filtered the draft"));
-    }
-
-    #[test]
     fn prepares_plain_rss_excerpts_and_validates_citations() {
         let article = Article {
             id: "example".to_owned(),
@@ -804,6 +560,7 @@ mod tests {
             link: Some("https://example.com/story".to_owned()),
             body: format!("<p>Reading &amp; learning {}</p>", "界".repeat(1000)),
             is_html: true,
+            tags: None,
         };
         let batch = [
             prepare_article(1, "Example Gazette", &article, None),
@@ -860,6 +617,7 @@ mod tests {
             link: Some("https://example.com/story".to_owned()),
             body: "Short RSS excerpt".to_owned(),
             is_html: false,
+            tags: None,
         };
         let page = "The new reading room will stay open until nine on weekdays. ".repeat(20);
         let source = prepare_article(1, "Example Gazette", &article, Some(page.clone()));
@@ -879,6 +637,7 @@ mod tests {
             link: Some("file:///not-a-publisher-page".to_owned()),
             body: "RSS excerpt".to_owned(),
             is_html: false,
+            tags: None,
         };
         let mut headline_only = article.clone();
         headline_only.link = None;

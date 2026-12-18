@@ -2,7 +2,9 @@ mod app;
 mod article_page;
 mod feeds;
 mod newspaper;
+mod openrouter;
 mod subscriptions;
+mod tagging;
 mod ui;
 
 use anyhow::{Context, Result, ensure};
@@ -89,6 +91,7 @@ fn main() -> Result<()> {
             result.context("run reader")?;
             restore.context("restore terminal")?;
             app.poll_feeds();
+            app.collect_tag_results();
             app.flush_cache().context("save article cache")?;
         }
     }
@@ -175,6 +178,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         redraw |= app.poll_feeds();
         redraw |= app.poll_page();
+        redraw |= app.poll_tags();
         redraw |= app.newspaper.poll();
         if redraw {
             mouse.set(app.view == View::Newspaper)?;

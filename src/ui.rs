@@ -17,10 +17,11 @@ const ACCENT: Style = Style::new().fg(Color::Cyan);
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const ARTICLE_MARKER: &str = "› ";
-const HELP_WIDE: &str = " h/l panes · j/k move · / search · o open · y yank · gg/G · ^u/^d page · Enter · r refresh · q quit";
-const HELP_NARROW: &str = " / search · o open · y yank · h/l panes · j/k move\n gg/G · ^u/^d page · Enter fold/read · r refresh · q quit";
-const FEEDS_HELP: &str = " a add feed · f new folder · d delete · Enter fold · j/k move · l next pane · r refresh · q quit";
-const PREVIEW_HELP: &str = " Enter fetch/toggle page · j/k scroll · gg/G · ^u/^d page · o open · y yank · h prev pane · q quit";
+const HELP_WIDE: &str = " h/l panes · j/k move · / search · # tags · T tag · o/y open/yank · ^u/^d page · r refresh · q quit";
+const HELP_NARROW: &str = " / search · # tags · T tag · o/y open/yank · h/l panes\n j/k move · gg/G · ^u/^d page · Enter · r refresh · q quit";
+const FEEDS_HELP: &str = " a add feed · f new folder · d delete · Enter fold · j/k move · # tags · T tag · r refresh · q quit";
+const TAGS_HELP: &str = " j/k browse · Enter filter · l articles · h feeds · T tag · q quit";
+const PREVIEW_HELP: &str = " Enter fetch/toggle page · j/k scroll · gg/G · ^u/^d page · / search · T tag · o open · y yank · h prev pane · q quit";
 const NEWSPAPER_HELP: &str = " h/l edition · t today · Enter generate/update · j/k scroll · click story to open · r refresh · q quit";
 
 #[derive(Default)]
@@ -49,11 +50,14 @@ impl Ui {
         let stacked = area.width < 72;
         let newspaper = app.view == View::Newspaper;
         let feeds_active = app.focus == Pane::Feeds;
+        let tags_active = app.focus == Pane::Tags;
         let preview_active = app.focus == Pane::Preview;
         let help = if newspaper {
             NEWSPAPER_HELP
         } else if feeds_active {
             FEEDS_HELP
+        } else if tags_active {
+            TAGS_HELP
         } else if preview_active {
             PREVIEW_HELP
         } else {
@@ -103,20 +107,28 @@ impl Ui {
             );
         }
         let sizes = [20, 35, 45].map(Constraint::Percentage);
-        let panes = if stacked {
+        let [sidebar, articles, preview] = if stacked {
             Layout::vertical(sizes)
         } else {
             Layout::horizontal(sizes)
         }
         .areas(content);
-        app.heights = panes.map(|pane| usize::from(pane.height.saturating_sub(2)));
-        draw_feeds(frame, app, panes[0]);
-        draw_articles(frame, app, panes[1]);
-        self.draw_preview(frame, app, panes[2]);
+        let [feeds, tags] = sidebar_panes(sidebar, stacked, tags_active);
+        app.heights =
+            [feeds, tags, articles, preview].map(|pane| usize::from(pane.height.saturating_sub(2)));
+        if !feeds.is_empty() {
+            draw_feeds(frame, app, feeds);
+        }
+        app.tag_heights.clear();
+        if !tags.is_empty() {
+            draw_tags(frame, app, tags);
+        }
+        draw_articles(frame, app, articles);
+        self.draw_preview(frame, app, preview);
         let (query, editing) = app.search_query();
         if editing || !query.is_empty() {
-            draw_search(frame, footer, query, editing);
-        } else if feeds_active || preview_active {
+            draw_search(frame, footer, query, editing, tags_active);
+        } else if app.focus != Pane::Articles {
             frame.render_widget(
                 Paragraph::new(help).style(DIM).wrap(Wrap { trim: true }),
                 footer,
@@ -297,13 +309,15 @@ fn draw_newspaper(
     );
 }
 
-fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool) {
+fn draw_search(frame: &mut Frame, area: Rect, query: &str, editing: bool, tags_active: bool) {
     if area.is_empty() {
         return;
     }
     let hint = Span::styled(
         if editing {
-            " -phrase excludes · Enter apply · Esc cancel · ^u clear "
+            " #tag · -exclude · Enter apply · Esc cancel · ^u clear "
+        } else if tags_active {
+            " j/k browse · Enter filter · Esc clear "
         } else {
             " / edit search · Esc clear · o open · y yank "
         },
@@ -456,6 +470,19 @@ fn selection(active: bool) -> Style {
     }
 }
 
+fn sidebar_panes(area: Rect, stacked: bool, tags_active: bool) -> [Rect; 2] {
+    if stacked && area.width >= 28 && area.height >= 3 {
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)]).areas(area)
+    } else if !stacked && area.height >= 6 {
+        let feed_height = ((u32::from(area.height) * 3 / 5) as u16).clamp(3, area.height - 3);
+        Layout::vertical([Constraint::Length(feed_height), Constraint::Fill(1)]).areas(area)
+    } else if tags_active {
+        [Rect::default(), area]
+    } else {
+        [area, Rect::default()]
+    }
+}
+
 fn draw_feeds(frame: &mut Frame, app: &mut App, area: Rect) {
     let active = app.focus == Pane::Feeds;
     let items = app.visible.iter().map(|&index| {
@@ -482,6 +509,50 @@ fn draw_feeds(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut app.feed_list);
 }
 
+fn draw_tags(frame: &mut Frame, app: &mut App, area: Rect) {
+    let active = app.focus == Pane::Tags;
+    let block = pane(" Tags [#] ", active);
+    if app.tags.is_empty() {
+        frame.render_widget(Paragraph::new("No tags yet").style(DIM).block(block), area);
+        return;
+    }
+
+    let inner = block.inner(area);
+    if inner.is_empty() {
+        frame.render_widget(block, area);
+        return;
+    }
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let included = app.included_tag();
+    let mut heights = Vec::with_capacity(app.tags.len());
+    let items: Vec<_> = app
+        .tags
+        .iter()
+        .map(|tag| {
+            let applied = included.is_some_and(|name| name.eq_ignore_ascii_case(&tag.name));
+            let marker = if applied { "✓ " } else { "" };
+            let style = if applied { ACCENT } else { Style::default() };
+            let label = format!("{marker}#{}  {}", feeds::one_line(&tag.name), tag.count);
+            let options = textwrap::Options::new(width)
+                .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit)
+                .word_splitter(textwrap::WordSplitter::NoHyphenation);
+            let lines: Vec<_> = textwrap::wrap(&label, options)
+                .into_iter()
+                .take(height)
+                .map(|line| Line::styled(line.into_owned(), style))
+                .collect();
+            heights.push(lines.len());
+            ListItem::new(Text::from(lines))
+        })
+        .collect();
+    app.tag_heights = heights;
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(selection(active));
+    frame.render_stateful_widget(list, area, &mut app.tag_list);
+}
+
 fn draw_articles(frame: &mut Frame, app: &mut App, area: Rect) {
     let active = app.focus == Pane::Articles;
     let count = app.article_count();
@@ -489,7 +560,7 @@ fn draw_articles(frame: &mut Frame, app: &mut App, area: Rect) {
     app.article_heights.clear();
     if count == 0 {
         let message = if app.has_search_filter() {
-            "No headlines match this search."
+            "No articles match this search."
         } else {
             "No articles in this selection."
         };
@@ -608,6 +679,11 @@ fn article_text(app: &App, width: usize) -> Vec<Line<'static>> {
             byline.push_str(&format!(" · {}", date.format("%Y-%m-%d %H:%M UTC")));
         }
         append_wrapped(&mut lines, &byline, width, DIM);
+        if let Some(tags) = &article.tags
+            && !tags.is_empty()
+        {
+            append_wrapped(&mut lines, &format!("#{}", tags.join(" #")), width, ACCENT);
+        }
         if let Some(link) = &article.link {
             append_wrapped(&mut lines, link, width, ACCENT);
         }
@@ -779,6 +855,10 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     fn app_with_headlines(titles: &[&str]) -> App {
+        app_with_tagged_headlines(titles, &[])
+    }
+
+    fn app_with_tagged_headlines(titles: &[&str], tags: &[&str]) -> App {
         let dir = tempfile::tempdir().unwrap();
         let url = "https://example.com/rss";
         let opml = dir.path().join("feeds.opml");
@@ -804,6 +884,8 @@ mod tests {
                             link: None,
                             body: String::new(),
                             is_html: false,
+                            tags: (!tags.is_empty())
+                                .then(|| tags.iter().map(|tag| (*tag).to_owned()).collect()),
                         })
                         .collect(),
                 },
@@ -972,6 +1054,54 @@ mod tests {
     }
 
     #[test]
+    fn tag_browser_renders_below_feeds_and_shows_the_applied_tag() {
+        let mut app = app_with_tagged_headlines(
+            &["City bus service", "New night routes"],
+            &["transportation"],
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut ui = Ui::default();
+        for key in [KeyCode::Char('#'), KeyCode::Enter] {
+            app.key(KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(row(buffer, 2, 0..24).contains("Feeds [a/f/d]"));
+        let tag_y = (3..23)
+            .find(|&y| row(buffer, y, 0..24).contains("Tags [#]"))
+            .unwrap();
+        assert!(row(buffer, tag_y + 1, 0..24).contains("✓ #transportation  2"));
+        assert!(row(buffer, 23, 0..120).contains("/ #transportation"));
+
+        terminal.backend_mut().resize(80, 24);
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        assert!(
+            app.tag_heights[0] > 1,
+            "long tags should wrap to stay readable"
+        );
+
+        terminal.backend_mut().resize(60, 24);
+        terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(row(buffer, 2, 0..30).contains("Feeds [a/f/d]"));
+        assert!(row(buffer, 2, 30..60).contains("Tags [#]"));
+        assert!(row(buffer, 3, 30..60).contains("#transportation"));
+    }
+
+    #[test]
+    fn preview_shows_searchable_hashtags() {
+        let app = app_with_tagged_headlines(
+            &["Night bus service expands"],
+            &["transportation", "government"],
+        );
+        let text: Vec<_> = article_text(&app, 60).iter().map(Line::to_string).collect();
+        assert!(
+            text.iter()
+                .any(|line| line == "#transportation #government")
+        );
+    }
+
+    #[test]
     fn search_prompt_shows_query_and_empty_results() {
         let mut app = app_with_headlines(&["Winter weather", "Local news"]);
         let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
@@ -982,9 +1112,9 @@ mod tests {
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(row(buffer, 28, 0..60).starts_with(" / 雪"));
-        assert!(row(buffer, 29, 0..60).contains("-phrase excludes"));
+        assert!(row(buffer, 29, 0..60).contains("#tag · -exclude"));
         assert!(row(buffer, 29, 0..60).contains("Esc cancel"));
-        assert!(row(buffer, 8, 1..59).contains("No headlines match this search."));
+        assert!(row(buffer, 8, 1..59).contains("No articles match this search."));
 
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         terminal.draw(|f| ui.draw(f, &mut app)).unwrap();
@@ -1112,6 +1242,7 @@ mod tests {
             link: None,
             body: String::new(),
             is_html: false,
+            tags: None,
         };
         let lines = headline_lines(&article, 31);
         assert_eq!(lines[0].spans[0].content, "Jan 01  ");

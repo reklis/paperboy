@@ -3,6 +3,7 @@ use crate::{
     feeds::{self, Article, Cache, FeedResult},
     newspaper::Newspaper,
     subscriptions::{Opml, Outline},
+    tagging::{self, Headline},
 };
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -17,12 +18,13 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Feeds,
+    Tags,
     Articles,
     Preview,
 }
 
 impl Pane {
-    const ALL: [Self; 3] = [Self::Feeds, Self::Articles, Self::Preview];
+    const ALL: [Self; 4] = [Self::Feeds, Self::Tags, Self::Articles, Self::Preview];
 
     pub fn index(self) -> usize {
         self as usize
@@ -41,6 +43,11 @@ pub struct TreeRow {
     pub url: Option<String>,
     path: Vec<usize>,
     end: usize,
+}
+
+pub struct TagRow {
+    pub name: String,
+    pub count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +79,13 @@ struct Refresh {
     failed: usize,
 }
 
+struct TagJob {
+    results: Receiver<Result<tagging::Batch>>,
+    total: usize,
+    processed: usize,
+    labeled: usize,
+}
+
 struct PageFetch {
     key: ArticleKey,
     result: Receiver<Result<String>>,
@@ -100,10 +114,13 @@ pub struct App {
     pub visible: Vec<usize>,
     expanded: HashSet<Vec<usize>>,
     pub feed_list: ListState,
+    pub tags: Vec<TagRow>,
+    pub tag_list: ListState,
     pub article_list: ListState,
     pub preview_scroll: usize,
     pub preview_revision: u64,
-    pub heights: [usize; 3],
+    pub heights: [usize; Pane::ALL.len()],
+    pub tag_heights: Vec<usize>,
     pub article_heights: Vec<usize>,
     opml: Opml,
     subscriptions_path: PathBuf,
@@ -117,6 +134,8 @@ pub struct App {
     errors: HashMap<String, String>,
     refresh: Option<Refresh>,
     pending_refresh: Vec<String>,
+    tag_job: Option<TagJob>,
+    pending_auto_tag: bool,
     fetched_pages: HashMap<ArticleKey, String>,
     show_fetched_page: HashSet<ArticleKey>,
     page_fetch: Option<PageFetch>,
@@ -135,6 +154,7 @@ impl App {
             Err(_) => (Cache::new(), true),
         };
         cache.retain(|url, _| urls.binary_search(url).is_ok());
+        let cache_dirty = tagging::migrate_cached_tags(&mut cache);
         let status = if cache_error {
             "Could not read article cache · press r to refresh"
         } else if cache.is_empty() {
@@ -152,10 +172,13 @@ impl App {
             visible: Vec::new(),
             expanded: HashSet::new(),
             feed_list: ListState::default().with_selected(Some(0)),
+            tags: Vec::new(),
+            tag_list: ListState::default(),
             article_list: ListState::default(),
             preview_scroll: 0,
             preview_revision: 0,
-            heights: [1; 3],
+            heights: [1; Pane::ALL.len()],
+            tag_heights: Vec::new(),
             article_heights: Vec::new(),
             opml,
             subscriptions_path,
@@ -165,10 +188,12 @@ impl App {
             articles: Vec::new(),
             cache,
             cache_path,
-            cache_dirty: false,
+            cache_dirty,
             errors: HashMap::new(),
             refresh: None,
             pending_refresh: Vec::new(),
+            tag_job: None,
+            pending_auto_tag: false,
             fetched_pages: HashMap::new(),
             show_fetched_page: HashSet::new(),
             page_fetch: None,
@@ -179,7 +204,7 @@ impl App {
             awaiting_g: false,
         };
         app.rebuild_tree();
-        app.rebuild_articles(None);
+        app.rebuild_scope(None);
         app
     }
 
@@ -229,9 +254,12 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok(feed) => {
+                        Ok(mut feed) => {
                             self.errors.remove(&url);
                             rebuild |= self.scope_urls.contains(&url);
+                            if let Some(previous) = self.cache.get(&url) {
+                                feed.carry_tags_from(previous);
+                            }
                             self.cache.insert(url, feed);
                             self.cache_dirty = true;
                         }
@@ -246,10 +274,11 @@ impl App {
         };
         let changed = previous != refresh.processed;
         if rebuild {
-            self.rebuild_articles(selection);
+            self.rebuild_scope(selection);
         }
         if done {
             let refresh = self.refresh.take().unwrap();
+            self.pending_auto_tag = true;
             self.status = format!(
                 "{} of {} feeds updated",
                 refresh.processed - refresh.failed,
@@ -266,6 +295,134 @@ impl App {
             }
         }
         done || changed
+    }
+
+    fn start_tagging(&mut self, automatic: bool) -> bool {
+        let config_path = self.subscriptions_path.with_file_name(".env");
+        let result = (|| -> Result<bool> {
+            if automatic && !tagging::auto_enabled(&config_path)? {
+                return Ok(false);
+            }
+            let mut candidates: Vec<_> = self
+                .cache
+                .iter()
+                .filter(|(url, _)| automatic || self.scope_urls.contains(*url))
+                .flat_map(|(url, feed)| {
+                    feed.articles
+                        .iter()
+                        .filter(|article| article.tags.is_none())
+                        .map(move |article| (url, article))
+                })
+                .collect();
+            if candidates.is_empty() {
+                if !automatic {
+                    self.set_notice("No untagged headlines in this feed or folder");
+                }
+                return Ok(false);
+            }
+            candidates.sort_unstable_by(|(u1, a1), (u2, a2)| {
+                a2.date
+                    .cmp(&a1.date)
+                    .then_with(|| u1.cmp(u2))
+                    .then_with(|| a1.id.cmp(&a2.id))
+            });
+            let total = candidates.len();
+            let headlines = candidates
+                .into_iter()
+                .map(|(url, article)| Headline {
+                    feed_url: url.clone(),
+                    article_id: article.id.clone(),
+                    title: article.title.clone(),
+                })
+                .collect();
+            self.tag_job = Some(TagJob {
+                results: tagging::start(&config_path, headlines)?,
+                total,
+                processed: 0,
+                labeled: 0,
+            });
+            Ok(true)
+        })();
+        match result {
+            Ok(started) => started,
+            Err(err) => {
+                self.set_notice(format!("Could not start tagging: {err:#}"));
+                true
+            }
+        }
+    }
+
+    pub fn poll_tags(&mut self) -> bool {
+        if self.tag_job.is_some() {
+            self.collect_tag_results()
+        } else {
+            self.refresh.is_none()
+                && self.pending_refresh.is_empty()
+                && std::mem::take(&mut self.pending_auto_tag)
+                && self.start_tagging(true)
+        }
+    }
+
+    pub fn collect_tag_results(&mut self) -> bool {
+        let Some(job) = self.tag_job.as_mut() else {
+            return false;
+        };
+        let previous = job.processed;
+        let mut rebuild = false;
+        let finished = loop {
+            match job.results.try_recv() {
+                Ok(Ok(batch)) => {
+                    job.processed += batch.len();
+                    for (headline, tags) in batch {
+                        let Some(article) =
+                            self.cache.get_mut(&headline.feed_url).and_then(|feed| {
+                                feed.articles.iter_mut().find(|article| {
+                                    article.id == headline.article_id
+                                        && article.title == headline.title
+                                })
+                            })
+                        else {
+                            // The feed or headline changed while the tags were being generated.
+                            continue;
+                        };
+                        if article.tags.is_none() {
+                            job.labeled += usize::from(!tags.is_empty());
+                            article.tags = Some(tags);
+                            self.cache_dirty = true;
+                            rebuild |= self.scope_urls.contains(&headline.feed_url);
+                        }
+                    }
+                }
+                Ok(Err(err)) => break Some(Err(err)),
+                Err(TryRecvError::Empty) => break None,
+                Err(TryRecvError::Disconnected) if job.processed == job.total => {
+                    break Some(Ok(()));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    break Some(Err(anyhow::anyhow!("Tagging stopped unexpectedly")));
+                }
+            }
+        };
+        let progressed = previous != job.processed;
+        if rebuild {
+            self.rebuild_scope(self.selected_key());
+        }
+        if let Some(result) = finished {
+            let job = self.tag_job.take().unwrap();
+            let mut message = match result {
+                Ok(()) => format!("Tagging complete · {} headlines labeled", job.labeled),
+                Err(err) => format!(
+                    "Tagging stopped: {err:#} · {}/{} checked",
+                    job.processed, job.total
+                ),
+            };
+            if self.flush_cache().is_err() {
+                message.push_str(" · could not save article cache");
+            }
+            self.set_notice(message);
+            return true;
+        }
+        progressed
     }
 
     pub fn poll_page(&mut self) -> bool {
@@ -375,6 +532,8 @@ impl App {
             "Fetching article page…".to_owned()
         } else if let Some(refresh) = &self.refresh {
             format!("Refreshing feeds {}/{}", refresh.processed, refresh.total)
+        } else if let Some(job) = &self.tag_job {
+            format!("Tagging headlines {}/{}", job.processed, job.total)
         } else if self.urls.is_empty() {
             "No subscriptions · press a in Feeds to add one, or import an OPML file".to_owned()
         } else if let Some(error) = self
@@ -491,12 +650,52 @@ impl App {
             .filter_map(|row| row.url.clone())
             .collect();
         self.article_list = ListState::default();
-        self.rebuild_articles(None);
+        self.rebuild_scope(None);
+    }
+
+    fn rebuild_scope(&mut self, keep: Option<ArticleKey>) {
+        self.rebuild_tags();
+        self.rebuild_articles(keep);
+    }
+
+    fn rebuild_tags(&mut self) {
+        self.tag_heights.clear();
+        // Count the entire selected scope, not just articles matching the current filter.
+        let mut counts = HashMap::new();
+        for feed in self.scope_urls.iter().filter_map(|url| self.cache.get(url)) {
+            for tags in feed
+                .articles
+                .iter()
+                .filter_map(|article| article.tags.as_ref())
+            {
+                for tag in tags {
+                    *counts.entry(tag.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut tags: Vec<_> = counts
+            .into_iter()
+            .map(|(name, count)| TagRow {
+                name: name.to_owned(),
+                count,
+            })
+            .collect();
+        tags.sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+        // Keep the highlighted tag selected as counts change and rows reorder.
+        let cursor = self.tag_list.selected().unwrap_or(0);
+        let current = self.tags.get(cursor).map(|tag| tag.name.as_str());
+        let next = tags
+            .iter()
+            .position(|tag| Some(tag.name.as_str()) == current);
+        self.tag_list
+            .select(next.or_else(|| (!tags.is_empty()).then(|| cursor.min(tags.len() - 1))));
+        self.tags = tags;
     }
 
     fn rebuild_articles(&mut self, keep: Option<ArticleKey>) {
         self.article_heights.clear();
-        let (phrase, exclude) = self.headline_filter();
+        let (phrase, exclude, hashtag) = self.article_filter();
         let phrase = phrase.to_lowercase();
         self.articles = self
             .scope_urls
@@ -507,8 +706,17 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter(|(_, article)| {
-                        phrase.is_empty()
-                            || (article.title.to_lowercase().contains(&phrase) != exclude)
+                        if phrase.is_empty() {
+                            return true;
+                        }
+                        let matches = if hashtag {
+                            article.tags.as_ref().is_some_and(|tags| {
+                                tags.iter().any(|tag| tag.eq_ignore_ascii_case(&phrase))
+                            })
+                        } else {
+                            article.title.to_lowercase().contains(&phrase)
+                        };
+                        matches != exclude
                     })
                     .map(|(index, _)| (url.clone(), index))
             })
@@ -765,16 +973,36 @@ impl App {
         }
     }
 
-    fn headline_filter(&self) -> (&str, bool) {
+    fn article_filter(&self) -> (&str, bool, bool) {
         let query = self.search_query().0.trim();
-        match query.strip_prefix('-') {
+        let (phrase, exclude) = match query.strip_prefix('-') {
             Some(phrase) => (phrase.trim_start(), true),
             None => (query, false),
+        };
+        match phrase.strip_prefix('#') {
+            Some(tag) => (tag.trim_start(), exclude, true),
+            None => (phrase, exclude, false),
         }
     }
 
     pub fn has_search_filter(&self) -> bool {
-        !self.headline_filter().0.is_empty()
+        !self.article_filter().0.is_empty()
+    }
+
+    pub fn included_tag(&self) -> Option<&str> {
+        let (term, exclude, hashtag) = self.article_filter();
+        (hashtag && !exclude && !term.is_empty()).then_some(term)
+    }
+
+    fn apply_selected_tag(&mut self) {
+        if let Some(tag) = self
+            .tag_list
+            .selected()
+            .and_then(|index| self.tags.get(index))
+        {
+            self.search = format!("#{}", tag.name);
+            self.rebuild_articles(self.selected_key());
+        }
     }
 
     fn begin_search(&mut self) {
@@ -865,6 +1093,24 @@ impl App {
         }
         match key.code {
             KeyCode::Char('/') => self.begin_search(),
+            KeyCode::Char('#') => {
+                self.focus = Pane::Tags;
+                if let Some(active) = self.included_tag()
+                    && let Some(index) = self
+                        .tags
+                        .iter()
+                        .position(|tag| tag.name.eq_ignore_ascii_case(active))
+                {
+                    self.tag_list.select(Some(index));
+                }
+            }
+            KeyCode::Char('T') if key.kind == KeyEventKind::Press && self.tag_job.is_none() => {
+                if self.refresh.is_some() || !self.pending_refresh.is_empty() {
+                    self.set_notice("Wait for feed refresh to finish before tagging");
+                } else {
+                    self.start_tagging(false);
+                }
+            }
             KeyCode::Esc if !self.search.is_empty() => {
                 self.search.clear();
                 self.rebuild_articles(self.selected_key());
@@ -875,13 +1121,21 @@ impl App {
                 Err(notice) => self.set_notice(notice),
             },
             KeyCode::Char('h') | KeyCode::Left => {
-                self.focus = Pane::ALL[self.focus.index().saturating_sub(1)]
+                self.focus = match self.focus {
+                    Pane::Preview => Pane::Articles,
+                    _ => Pane::Feeds,
+                }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                self.focus = Pane::ALL[(self.focus.index() + 1).min(2)]
+                self.focus = match self.focus {
+                    Pane::Feeds | Pane::Tags => Pane::Articles,
+                    Pane::Articles | Pane::Preview => Pane::Preview,
+                }
             }
-            KeyCode::Tab => self.focus = Pane::ALL[(self.focus.index() + 1) % 3],
-            KeyCode::BackTab => self.focus = Pane::ALL[(self.focus.index() + 2) % 3],
+            KeyCode::Tab => self.focus = Pane::ALL[(self.focus.index() + 1) % Pane::ALL.len()],
+            KeyCode::BackTab => {
+                self.focus = Pane::ALL[(self.focus.index() + Pane::ALL.len() - 1) % Pane::ALL.len()]
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::PageDown => self.page(1, false),
@@ -904,6 +1158,9 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') if self.focus == Pane::Feeds => {
                 self.toggle_folder()
             }
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == Pane::Tags => {
+                self.apply_selected_tag()
+            }
             KeyCode::Enter if self.focus == Pane::Articles => self.focus = Pane::Preview,
             KeyCode::Enter if self.focus == Pane::Preview && key.kind == KeyEventKind::Press => {
                 self.toggle_article_page()
@@ -916,19 +1173,26 @@ impl App {
     fn page(&mut self, direction: isize, half: bool) {
         let rows = self.heights[self.focus.index()] / if half { 2 } else { 1 };
         let rows = rows.max(1);
-        if self.focus != Pane::Articles || self.article_heights.is_empty() {
+        let (selected, heights) = match self.focus {
+            Pane::Tags => (self.tag_list.selected(), self.tag_heights.as_slice()),
+            Pane::Articles => (
+                self.article_list.selected(),
+                self.article_heights.as_slice(),
+            ),
+            _ => (None, &[][..]),
+        };
+        let Some(selected) = selected.filter(|&index| index < heights.len()) else {
             self.move_by(direction * rows as isize);
             return;
-        }
+        };
 
-        let selected = self.article_list.selected().unwrap_or(0);
         let mut target = selected;
         let mut remaining = rows;
         while let Some(next) = target
             .checked_add_signed(direction)
-            .filter(|&next| next < self.article_heights.len())
+            .filter(|&next| next < heights.len())
         {
-            let height = self.article_heights[target.min(next)];
+            let height = heights[target.min(next)];
             if height > remaining && target != selected {
                 break;
             }
@@ -944,6 +1208,7 @@ impl App {
     fn move_by(&mut self, delta: isize) {
         let position = match self.focus {
             Pane::Feeds => self.feed_list.selected().unwrap_or(0),
+            Pane::Tags => self.tag_list.selected().unwrap_or(0),
             Pane::Articles => self.article_list.selected().unwrap_or(0),
             Pane::Preview => self.preview_scroll,
         };
@@ -959,6 +1224,10 @@ impl App {
                     self.select_scope();
                 }
             }
+            Pane::Tags if !self.tags.is_empty() => {
+                self.tag_list
+                    .select(Some(position.min(self.tags.len() - 1)));
+            }
             Pane::Articles if !self.articles.is_empty() => {
                 let next = Some(position.min(self.articles.len() - 1));
                 if self.article_list.selected() != next {
@@ -967,7 +1236,7 @@ impl App {
                 }
             }
             Pane::Preview => self.preview_scroll = position,
-            Pane::Articles => {}
+            Pane::Articles | Pane::Tags => {}
         }
     }
 }
@@ -1042,6 +1311,7 @@ mod tests {
                 link: None,
                 body: String::new(),
                 is_html: false,
+                tags: None,
             };
             app.cache.insert(
                 url,
@@ -1417,6 +1687,208 @@ mod tests {
             app.selected_article().unwrap().0.title,
             "https://example.com/b"
         );
+    }
+
+    #[test]
+    fn tag_browser_ranks_by_scope_count_and_keeps_the_highlighted_tag() {
+        let mut app = test_app();
+        app.cache.get_mut("https://example.com/a").unwrap().articles[0].tags =
+            Some(vec!["space".to_owned(), "weather".to_owned()]);
+        app.cache.get_mut("https://example.com/b").unwrap().articles[0].tags =
+            Some(vec!["weather".to_owned(), "crime".to_owned()]);
+        app.rebuild_scope(None);
+        let counts = |app: &App| {
+            app.tags
+                .iter()
+                .map(|tag| (tag.name.clone(), tag.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            counts(&app),
+            [
+                ("weather".to_owned(), 2),
+                ("crime".to_owned(), 1),
+                ("space".to_owned(), 1)
+            ]
+        );
+
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus == Pane::Tags);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.included_tag(), Some("crime"));
+        assert_eq!(
+            app.selected_article().unwrap().0.title,
+            "https://example.com/b"
+        );
+        assert_eq!(app.tags.len(), 3); // Nonmatching tags stay available to browse.
+
+        app.cache.get_mut("https://example.com/a").unwrap().articles[0].tags =
+            Some(vec!["space".to_owned(), "crime".to_owned()]);
+        app.rebuild_scope(app.selected_key());
+        assert_eq!(app.tags[0].name, "crime");
+        assert_eq!(app.tag_list.selected(), Some(0)); // Follow the tag as it moves up.
+
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.focus == Pane::Articles);
+        press(&mut app, KeyCode::Char('#'));
+        assert!(app.focus == Pane::Tags);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.article_count(), 2);
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Down); // Select the folder containing only feed a.
+        assert_eq!(
+            counts(&app),
+            [("crime".to_owned(), 1), ("space".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn old_article_specific_tags_are_cleaned_up_on_startup() {
+        let mut app = test_app();
+        let a = "https://example.com/a";
+        let b = "https://example.com/b";
+        app.cache.get_mut(a).unwrap().articles[0].tags =
+            Some(vec!["space".to_owned(), "rocket-launch-today".to_owned()]);
+        let second = &mut app.cache.get_mut(b).unwrap().articles;
+        second[0].tags = Some(vec!["rocket-launch-today".to_owned()]);
+        let mut abstained = second[0].clone();
+        abstained.id = "no-clear-topic".to_owned();
+        abstained.tags = Some(vec![]);
+        second.push(abstained);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        feeds::save_cache(&path, &app.cache).unwrap();
+
+        let mut app = App::new(app.opml, dir.path().join("feeds.opml"), path.clone());
+        assert_eq!(app.tags.len(), 1);
+        assert_eq!(app.tags[0].name, "space");
+        assert_eq!(app.tags[0].count, 1);
+        assert!(app.cache_dirty);
+        app.flush_cache().unwrap();
+        let saved = feeds::load_cache(&path).unwrap();
+        assert_eq!(saved[a].articles[0].tags.as_ref().unwrap(), &["space"]);
+        assert!(saved[b].articles[0].tags.is_none()); // Eligible for broad topic tagging.
+        assert_eq!(saved[b].articles[1].tags, Some(vec![]));
+    }
+
+    #[test]
+    fn hashtag_search_is_exact_case_insensitive_and_scoped() {
+        let mut app = test_app();
+        let first = &mut app.cache.get_mut("https://example.com/a").unwrap().articles[0];
+        first.title = "City expands its night bus service".to_owned();
+        first.tags = Some(vec!["transportation".to_owned()]);
+        let second = &mut app.cache.get_mut("https://example.com/b").unwrap().articles[0];
+        second.title = "Public transit proposals open for feedback".to_owned();
+        second.tags = Some(vec!["travel".to_owned()]);
+
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "#TRANS");
+        assert_eq!(app.article_count(), 0);
+        type_query(&mut app, "PORTATION");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.article_count(), 1);
+        assert!(
+            app.selected_article()
+                .unwrap()
+                .0
+                .title
+                .contains("night bus")
+        );
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::End); // Scope to the second feed only.
+        assert_eq!(app.article_count(), 0);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.article_count(), 1);
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "-#transportation");
+        assert_eq!(app.article_count(), 1);
+        assert!(
+            app.selected_article()
+                .unwrap()
+                .0
+                .title
+                .contains("proposals")
+        );
+    }
+
+    #[test]
+    fn keeps_completed_tags_and_updates_the_filter_when_a_later_batch_fails() {
+        let mut app = test_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.cache_path = dir.path().join("cache.json");
+        press(&mut app, KeyCode::Char('/'));
+        type_query(&mut app, "#local-news");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.article_count(), 0);
+        assert!(!app.poll_tags()); // Browsing the cache doesn't start a network request.
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.tag_job = Some(TagJob {
+            results: receiver,
+            total: 2,
+            processed: 0,
+            labeled: 0,
+        });
+        let feed_url = "https://example.com/a".to_owned();
+        let article = &app.cache[&feed_url].articles[0];
+        sender
+            .send(Ok(vec![(
+                Headline {
+                    feed_url: feed_url.clone(),
+                    article_id: article.id.clone(),
+                    title: article.title.clone(),
+                },
+                vec!["local-news".to_owned()],
+            )]))
+            .unwrap();
+        assert!(app.poll_tags());
+        assert_eq!(app.article_count(), 1);
+        assert_eq!(app.tags.len(), 1);
+        assert_eq!(app.tags[0].name, "local-news");
+        assert_eq!(app.tags[0].count, 1);
+        assert_eq!(app.status(), "Tagging headlines 1/2");
+
+        sender
+            .send(Err(anyhow::anyhow!("mock provider error")))
+            .unwrap();
+        assert!(app.poll_tags());
+        assert!(app.tag_job.is_none());
+        assert!(app.status().contains("mock provider error"));
+        let saved = feeds::load_cache(&app.cache_path).unwrap();
+        assert_eq!(
+            saved[&feed_url].articles[0].tags.as_ref().unwrap(),
+            &["local-news"]
+        );
+        assert!(saved["https://example.com/b"].articles[0].tags.is_none());
+    }
+
+    #[test]
+    fn ignores_tags_for_a_headline_changed_during_a_job() {
+        let mut app = test_app();
+        let feed_url = "https://example.com/b".to_owned();
+        let article = &mut app.cache.get_mut(&feed_url).unwrap().articles[0];
+        let headline = Headline {
+            feed_url: feed_url.clone(),
+            article_id: article.id.clone(),
+            title: std::mem::replace(&mut article.title, "Updated headline".to_owned()),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.tag_job = Some(TagJob {
+            results: receiver,
+            total: 1,
+            processed: 0,
+            labeled: 0,
+        });
+        sender
+            .send(Ok(vec![(headline, vec!["stale".to_owned()])]))
+            .unwrap();
+        drop(sender);
+        assert!(app.poll_tags());
+        assert!(app.cache[&feed_url].articles[0].tags.is_none());
+        assert!(!app.cache_dirty);
     }
 
     #[test]

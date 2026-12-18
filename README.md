@@ -48,7 +48,7 @@ You can move `paperboy.exe` to a folder on your user `PATH` to run it from anywh
 
 The release also includes `SHA256SUMS` and `paperboy-source.tar.gz` (the corresponding source with vendored dependencies).
 
-An OpenRouter key is only needed to generate Daily Newspaper editions, not to read RSS or Atom feeds.
+An OpenRouter key is only needed for the Daily Newspaper and AI headline tagging, not to read RSS or Atom feeds or search saved tags.
 
 ## Run from this checkout
 
@@ -75,6 +75,25 @@ The default model is the low-cost, paid `openai/gpt-6-luna`. Generation uses you
 
 Editions are saved in the `newspaper` subfolder of the [cache folder](#config-and-cache-locations) and can be reread without an API call even after those articles leave the feed cache. New editions can only use articles still in the cache; undated articles are excluded.
 
+## AI headline tags
+
+To automatically tag headlines after each feed refresh, put these settings in `.env` in the [config folder](#config-and-cache-locations), or set them as environment variables:
+
+```dotenv
+OPENROUTER_API_KEY=your-key
+PAPERBOY_AUTO_TAG=true
+```
+
+Tagging runs in the background across all subscriptions. Only headlines and temporary numeric IDs are sent to OpenRouter, not article text, links, or feed names. The first run can tag your existing cache; later refreshes only send headlines that haven't been tagged yet or whose title has changed. Requests use your OpenRouter credits. The default model is `openai/gpt-4.1-mini`; set `PAPERBOY_TAG_MODEL` to use a different OpenRouter model that supports JSON responses. Environment variables override `.env`.
+
+Automatic tagging is off unless `PAPERBOY_AUTO_TAG=true`, and `--no-refresh` doesn't start it on launch. To tag on demand, press `T` in the Articles tab. This processes untagged headlines in the selected feed or folder (or **All feeds**), regardless of the search filter. If a batch fails, earlier results are kept; press `T` or refresh again with automatic tagging enabled to retry the remaining headlines.
+
+Each headline gets up to two tags from a fixed set of broad topics such as `technology`, `health`, `sports`, and `transportation`. Existing tags outside this topic list are removed from the cache on startup. If a headline loses all its tags, press `T` or refresh with automatic tagging enabled to classify it again.
+
+The **Tags** pane below **Feeds** lists tags for the selected feed or folder, from most articles to fewest, with alphabetical ties. On narrow terminals it sits beside **Feeds**. Press `#` to focus it, use `j` / `k` to browse, and press `Enter` to filter the headlines by the highlighted tag. Press `l` to move to the filtered headlines or `Esc` to clear the filter. Choose **All feeds** to browse tags across subscriptions.
+
+Tags also appear in the article preview and are stored with the cached articles. To type a tag directly, press `/` and enter `#transportation`. This finds articles with that exact tag, even if their titles don't contain the word. Use `-#transportation` to exclude that tag. Tag matching ignores case.
+
 ## Article tab keys
 
 | Key | Action |
@@ -84,10 +103,12 @@ Editions are saved in the `newspaper` subfolder of the [cache folder](#config-an
 | `j` / `k`, ↓ / ↑ | Move the selection or scroll the article; the headline list keeps the highlight near the middle when possible |
 | `gg` / `G` | Jump to the top / bottom |
 | `Ctrl+u` / `Ctrl+d` | Move half a page (`PageUp` / `PageDown` for a full page) |
-| `Enter` / `Space` | Expand or collapse the selected folder |
+| `Enter` / `Space` in Feeds or Tags | Expand or collapse the selected folder, or filter by the selected tag |
+| `#` | Focus the Tags pane |
 | `Enter` in the article list | Focus the preview |
 | `Enter` in the article pane | Fetch and render the article's web page as Markdown (press again to toggle back to the RSS preview) |
-| `/` | Search headlines in the current feed or folder |
+| `/` | Search headlines or use `#tag` to filter by tag in the current feed or folder |
+| `T` | Generate tags for untagged headlines in the current feed or folder |
 | `Enter` / `Esc` while searching | Keep the filter / cancel editing |
 | `Esc` after applying a search | Clear the filter |
 | `o` | Open the selected article in your default web browser |
@@ -95,7 +116,7 @@ Editions are saved in the `newspaper` subfolder of the [cache folder](#config-an
 | `r` | Refresh feeds |
 | `q`, `Ctrl+c` | Quit |
 
-Search filters headlines as you type, ignoring case. Start the query with `-` to hide headlines containing the phrase: press `/`, type `-black friday`, and press `Enter`. Select **All feeds** to filter across subscriptions. Press `/` again to edit the current filter, or `Ctrl+u` while typing to clear the query.
+Without `#`, search filters headlines as you type, ignoring case. Start the query with `-` to hide headlines containing the phrase: press `/`, type `-black friday`, and press `Enter`. Select **All feeds** to filter across subscriptions. Press `/` again to edit the current filter, or `Ctrl+u` while typing to clear the query.
 
 If no desktop clipboard is available, `y` sends the URL to the terminal clipboard via OSC 52. This works over SSH if the terminal (and multiplexer, if used) allows it.
 
@@ -127,7 +148,7 @@ Import preserves the OPML folder tree. It requires `--replace` to overwrite an e
 
 An absolute `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` overrides the respective base folder on any platform; Paperboy appends `paperboy`. The config folder holds `subscriptions.opml` and the optional `.env`; the cache folder holds `articles.json` and saved newspaper editions.
 
-Run `cargo test --locked` to check OPML round-tripping, feed parsing, and folder navigation.
+Run `cargo test --locked` to check OPML round-tripping, feed parsing, folder navigation, and tag filtering and persistence.
 
 ## License
 

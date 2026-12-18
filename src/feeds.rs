@@ -24,6 +24,26 @@ pub struct Feed {
     pub articles: Vec<Article>,
 }
 
+impl Feed {
+    pub fn carry_tags_from(&mut self, previous: &Self) {
+        let tagged: HashMap<_, _> = previous
+            .articles
+            .iter()
+            .filter_map(|article| {
+                Some((
+                    (article.id.as_str(), article.title.as_str()),
+                    article.tags.as_ref()?,
+                ))
+            })
+            .collect();
+        for article in &mut self.articles {
+            article.tags = tagged
+                .get(&(article.id.as_str(), article.title.as_str()))
+                .map(|tags| (*tags).clone());
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Article {
     pub id: String,
@@ -32,6 +52,9 @@ pub struct Article {
     pub link: Option<String>,
     pub body: String,
     pub is_html: bool,
+    // None is pending; an empty list means the model classified but didn't label it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 pub fn web_url(link: &str) -> Option<Url> {
@@ -167,6 +190,7 @@ fn parse(bytes: &[u8], base: &str) -> Result<Feed> {
                 link,
                 body: body.chars().take(MAX_BODY_CHARS).collect(),
                 is_html,
+                tags: None,
             })
         })
         .take(MAX_ARTICLES)
@@ -237,6 +261,33 @@ mod tests {
             html_text(&article.body, 80).unwrap().trim(),
             "Full story & details"
         );
+    }
+
+    #[test]
+    fn legacy_cache_loads_and_refresh_keeps_tags_only_for_unchanged_headlines() {
+        let old = r#"{"title":"Feed","articles":[
+            {"id":"1","title":"One","date":null,"link":null,"body":"old","is_html":false},
+            {"id":"2","title":"Two","date":null,"link":null,"body":"old","is_html":false},
+            {"id":"3","title":"Three","date":null,"link":null,"body":"old","is_html":false}
+        ]}"#;
+        let mut previous: Feed = serde_json::from_str(old).unwrap();
+        assert!(
+            previous
+                .articles
+                .iter()
+                .all(|article| article.tags.is_none())
+        );
+        previous.articles[0].tags = Some(vec!["local-news".to_owned()]);
+        previous.articles[1].tags = Some(vec!["other-news".to_owned()]);
+        previous.articles[2].tags = Some(Vec::new());
+
+        let mut refreshed: Feed = serde_json::from_str(old).unwrap();
+        refreshed.articles[0].body = "updated body".to_owned();
+        refreshed.articles[1].title = "Updated headline".to_owned();
+        refreshed.carry_tags_from(&previous);
+        assert_eq!(refreshed.articles[0].tags, previous.articles[0].tags);
+        assert!(refreshed.articles[1].tags.is_none());
+        assert_eq!(refreshed.articles[2].tags, Some(Vec::new()));
     }
 
     #[test]
